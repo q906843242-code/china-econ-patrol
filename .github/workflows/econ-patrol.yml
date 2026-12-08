@@ -1,0 +1,89 @@
+name: China Economy Patrol & WeChat Push
+
+on:
+  schedule:
+    # 工作日北京时间 08:30（UTC 00:30，周一至周五）
+    - cron: "30 0 * * 1-5"
+    # 复盘第一站：12月20日 北京时间 09:00（UTC 01:00）— 中央经济工作会议公报复盘
+    - cron: "0 1 20 12 *"
+    # 复盘第二/三站：3月10日、3月15日 北京时间 09:00（UTC 01:00）— 两会政府工作报告 & 预算报告复盘
+    - cron: "0 1 10,15 3 *"
+
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "运行模式（auto 自动按日期切换）"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - daily
+          - review_cewc
+          - review_npc_report
+          - review_budget
+      always_push:
+        description: "即使无实质会议也推一条微信报平安"
+        required: false
+        default: false
+        type: boolean
+      force_run:
+        description: "忽略同日去重，强制写入并推送"
+        required: false
+        default: false
+        type: boolean
+      test_push:
+        description: "仅测试微信推送通道（不调用 Gemini API）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  patrol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run economy patrol
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+          PATROL_MODE: ${{ github.event.inputs.mode || 'auto' }}
+          ALWAYS_PUSH: ${{ github.event.inputs.always_push || 'false' }}
+          FORCE_RUN: ${{ github.event.inputs.force_run || 'false' }}
+        run: |
+          if [ "${{ github.event.inputs.test_push }}" = "true" ]; then
+            python src/patrol.py --test-push
+          else
+            python src/patrol.py
+          fi
+
+      - name: Commit updated ledger
+        if: ${{ github.event.inputs.test_push != 'true' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add 经济会议台账.md
+          if ! git diff --cached --quiet; then
+            DATE_BJT=$(TZ='Asia/Shanghai' date +'%Y-%m-%d')
+            git commit -m "chore(ledger): update economy patrol ${DATE_BJT} [skip ci]"
+            git push
+          else
+            echo "台账无新增变更，无需提交。"
+          fi
