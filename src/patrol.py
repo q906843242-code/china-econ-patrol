@@ -43,8 +43,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 LEDGER_PATH = REPO_ROOT / "经济会议台账.md"
 
 DEFAULT_MODEL_CHAIN = [
-    "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
     "gemini-3.1-flash-lite",
 ]
 
@@ -1235,6 +1235,13 @@ def main() -> int:
     force_run = args.force or parse_bool_env("FORCE_RUN", False)
 
     print(f"[启动] 当前北京时间：{today.strftime('%Y-%m-%d %H:%M:%S')} | 模式：{mode}（{mode_label(mode)}）")
+
+    # 提前同日去重检查：若双保险定时任务第二次触发且当日已成功记录，直接 0 消耗退出
+    if not args.dry_run and not force_run and LEDGER_PATH.exists():
+        date_header = f"## {today.strftime('%Y-%m-%d')}（{mode_label(mode)}）"
+        if date_header in LEDGER_PATH.read_text(encoding="utf-8"):
+            print(f"[跳过] 台账已存在“{date_header}”，本次为兜底补跑触发，直接退出（零 API 消耗、不重复推送）。")
+            return 0
 
     if args.dry_run:
         report, model_used = build_dry_run_report(today, empty=args.dry_run_empty)
