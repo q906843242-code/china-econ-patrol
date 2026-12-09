@@ -2,12 +2,16 @@ name: China Economy Patrol & WeChat Push
 
 on:
   schedule:
-    # 工作日北京时间 08:30（UTC 00:30，周一至周五）
-    - cron: "30 0 * * 1-5"
-    # 复盘第一站：12月20日 北京时间 09:00（UTC 01:00）— 中央经济工作会议公报复盘
-    - cron: "0 1 20 12 *"
-    # 复盘第二/三站：3月10日、3月15日 北京时间 09:00（UTC 01:00）— 两会政府工作报告 & 预算报告复盘
-    - cron: "0 1 10,15 3 *"
+    # 错峰主触发：工作日北京时间 08:13（UTC 00:13），避开全球 :00/:30 拥堵队列
+    - cron: "13 0 * * 1-5"
+    # 二次兜底：工作日北京时间 08:37（UTC 00:37）；若已成功则脚本 0 消耗秒退
+    - cron: "37 0 * * 1-5"
+    # 三次兜底：工作日北京时间 09:05（UTC 01:05）；防 GitHub 免费调度连续丢单
+    - cron: "5 1 * * 1-5"
+    # 复盘第一站：12月20日 北京时间 09:11（UTC 01:11）— 中央经济工作会议公报复盘
+    - cron: "11 1 20 12 *"
+    # 复盘第二/三站：3月10日、3月15日 北京时间 09:11（UTC 01:11）— 两会政府工作报告 & 预算报告复盘
+    - cron: "11 1 10,15 3 *"
 
   workflow_dispatch:
     inputs:
@@ -61,7 +65,7 @@ jobs:
       - name: Run economy patrol
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           PATROL_MODE: ${{ github.event.inputs.mode || 'auto' }}
