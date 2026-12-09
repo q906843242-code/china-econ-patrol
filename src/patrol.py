@@ -1,22 +1,19 @@
 #!/usr/bin/env python3
 """
-中国政经政策环境 × 社会舆论 × 外媒涉华 自动巡检与微信早报脚本
+中文世界每日全景信息早报 V6（3天跨日去重 × 跨源共振硬指标 × 导语直抓防脑补 × 稀缺S级 × 有话才评）
 
-核心流程：
-1. 免费多源直抓（0 搜索配额消耗）：
-   - [官媒直抓·政经权威]
-     * 央视网《新闻联播》最新完整目录（tv.cctv.com）
-     * 《人民日报》官方电子版头版 + 要闻版 + 评论版（paper.people.com.cn）
-     * 《求是》网最新刊发/深度调研/评论（qstheory.cn）
-     * 中国政府网最新政策文件 JSON + 要闻页（gov.cn）
-     * Google News 央媒/部委/宏观数据专项 RSS
-   - [国内社会舆论] 民生、就业、消费、楼市、行业与重大科技/社会热议焦点（过滤娱乐八卦）
-   - [外媒涉华观察] 路透/彭博/FT/WSJ/CNBC/SCMP/联合早报等海外主流媒体多视角涉华报道
-2. 调用 Gemini API (google-genai Interactions API + 严格 JSON Schema) 系统整理：
-   - 第一板块不硬限条数，充分拼出当前国内政策环境与趋势全景；
-   - 第二、三板块按热门程度、重要性与特殊性综合推送多条并配深度分析；
-   - 内置自动容灾降级链（gemini-4-hydrogen -> gemini-3.5-flash-lite -> gemini-3.1-flash-lite）。
-3. 追加写入仓库《经济会议台账.md》（同日自动去重），并推送移动端报刊级 HTML 早报到微信。
+V6 四大核心进化：
+1. 近 3 天跨日记忆与去重：
+   自动读取《经济会议台账.md》近 3 个历史日期的已推标题；已推过且无实质新进展的旧闻一律跳过；
+   有重大新进展的标 [续进] 且只写增量变化，告别连续三天看同一条热搜。
+2. 客观「跨源共振度」+ 严格 S 级稀缺：
+   代码先计算同一事件在多少不同信源/平台同步出现（如“跨4源共振”），作为硬量化依据；
+   严格收紧 S 级（≥88分，每日通常 0—2 条、上限 3 条），每条附透明得分依据。
+3. 轻量并发抓取官网导语 + 反脑补硬红线：
+   并发提取人民日报、联合早报、澎湃、中国政府网等高优条目的真实导语（<4秒），
+   严禁模型凭记忆编造候选池未出现的具体数字/人名，严禁把两件无关事硬拼成一条。
+4. 「有干货才评，没必要就留白」：
+   允许 note 留空，彻底消除为了填格子硬挤出来的“彰显了/体现了/释放出”公文套话。
 """
 
 from __future__ import annotations
@@ -30,11 +27,12 @@ import sys
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import requests
 
@@ -43,9 +41,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 LEDGER_PATH = REPO_ROOT / "经济会议台账.md"
 
 DEFAULT_MODEL_CHAIN = [
-    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
     "gemini-4-hydrogen",
-    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
 ]
 
 HTTP_HEADERS = {
@@ -55,20 +54,10 @@ HTTP_HEADERS = {
     )
 }
 
-AUTHORITATIVE_DOMESTIC = (
-    "新闻联播", "人民日报", "求是", "中国政府网", "新华社", "新华网", "人民网",
-    "国务院", "央视", "经济日报", "中国新闻网", "中新网", "中国经济网",
-    "证券时报", "上海证券报", "中国证券报", "第一财经", "财新", "21财经",
-    "21世纪经济报道", "澎湃", "界面", "新京报", "南方周末", "经济参考报",
-    "三联", "国家发改委", "财政部", "中国人民银行",
-)
-
 AUTHORITATIVE_OVERSEAS = (
-    "Reuters", "Bloomberg", "Financial Times", "FT", "Wall Street Journal", "WSJ",
-    "The Economist", "CNBC", "South China Morning Post", "SCMP", "Nikkei",
-    "BBC", "New York Times", "Associated Press", "AP News", "CNN", "ABC News",
-    "Guardian", "Forbes", "联合早报", "早报", "路透", "彭博", "金融时报",
-    "华尔街日报", "日经", "BBC中文",
+    "联合早报", "BBC", "纽约时报", "紐約時報", "Reuters", "Bloomberg",
+    "Financial Times", "FT", "Wall Street Journal", "WSJ", "CNBC",
+    "South China Morning Post", "SCMP", "香港01", "RFI", "美国之音", "日经",
 )
 
 REVIEW_DATES = {
@@ -77,120 +66,133 @@ REVIEW_DATES = {
     (3, 15): "review_budget",
 }
 
-BASELINE_CONTEXT = """
-【长期分析基准与核对尺】
-1. 核心主线：以中国式现代化为总纲，五条分线为“新质生产力/现代化产业体系、内需主导、改革攻坚、民生增收、安全与从严治党”；2027年下半年将召开党的二十一大，2026—2027年处于“交账期”。
-2. 供需定性：《求是》2026年第18—21期系列文章将核心矛盾定性为“供强需弱、新强旧弱、外强内弱”，点破间接税财税体制与GDP考核对“重生产轻消费”的内生激励。
-3. 历史规律：过去五年“花钱型/给钱型”政策基本落地，“动制度型/分钱型”改革长期滞后。
-4. 2026年12月7日中央政治局会议最新定调：总基调从“提质增效”转向“以进促稳”；“就业优先战略”首次与“扩大内需战略”并列；再提“促进投资止跌回稳”；房地产转向“新模式基础制度平稳落地”；财政强调“更加积极有效”；“完善资本市场稳市机制”。
-5. 五项“动真格”验真尺（12—18个月内动3条以上才算实质转折）：
-   ① 消费税征收环节后移并稳步下划地方有无明确时间表
-   ② “投资于人”（教育、医疗、养老、托育）财政支出增速是否超过基建
-   ③ 城乡居民增收计划有无量化目标
-   ④ 地方政绩考核是否实质纳入消费/居民收入类指标
-   ⑤ 整治“内卷式”竞争有无针对地方违规补贴招商的实质问责或退出案例
+PANORAMA_SCOPE = """
+【全景覆盖范围（四大维度同等重视）】
+1. 顶层政治、人事与思想文化导向：中央会议、最高层重要论述（经济/党建/文艺/外交等）、省部级及以上重要人事变动及海外政情分析/传闻、反腐大案。
+2. 宏观经济、财税金融与产业科技：宏观数据（CPI/PPI/外贸/社零）、财税与地方债/不良资产、楼市股市与居民储蓄偏好、头部企业与AI/制造动向。
+3. 国际地缘博弈与全球华人重大事件：中美/中欧/周边经贸外交博弈；引发国内外及全球华人强烈反响的重大安全/社会事件及美日政界/侨界反响。
+4. 全网社媒热榜（微博/知乎/抖音/头条/百度/澎湃/小红书破圈）：真正破圈的公共议题（反腐、就业招考公平、民生治理、金融消费体感、科技商业爆款）。
+唯一坚决剔除：纯明星八卦绯闻、普通体育比赛比分、穿搭美食广告、常规外交礼节贺电。
+""".strip()
+
+SCORING_RUBRIC = """
+【透明 100 分量化分级标准（严格执行 S 级稀缺制）】
+五维权重：重要性/层级(30) + 跨源共振与公共热度(25) + 信息增量与特殊性(20) + 现实/政治影响(15) + 事实硬实度(10)。
+- **S级（88—100分，严格稀缺：全篇通常 0—2 条，绝不超过 3 条！）**：
+  仅授予“改变政治/经济/外交大局的一级会议或罕见高层人事、重大宏观硬数据发布、或跨多平台引爆且引发高层/外交介入的超级突发事件”。严禁给普通解读、次生跟进报道或单家机构报告打 S 级！
+- **A级（74—87分）**：高价值重点动态、重要官媒/早报深度报道、部委规章、多平台高热公共议题。
+- **B+级（65—73分）**：值得顺带知晓的补充观察信号。
+- **< 65分**：直接淘汰。
+""".strip()
+
+HARD_CONSTRAINTS = """
+【六条铁律（违反任何一条均为失职）】
+1. **跨日去重与[续进]机制**：认真核对下方【近3天已推送历史清单】。已经推过的旧事件，若今天**没有实质新进展**（新表态、新数据、新调查结果、新动作），**必须跳过不重推**；若确有实质新进展，标题必须以 `[续进]` 开头，且只写今天新增的变化，绝不复述旧闻。
+2. **一件事一条，严禁硬拼**：绝对禁止把两件不相关的事件强行塞进同一条卡片（例如“欧盟贸易工具”和“释放学者”绝不能拼成一条）。
+3. **零脑补铁律（严防幻觉）**：只能写候选池标题和【导语/摘要】里**确切出现**的事实、人名与数字！候选池没出现的具体金额、名单、百分比或原话，**绝对不许凭训练记忆自行补全**，拿不准的细节宁可不写。
+4. **有干货才写短评，没必要就留空**：`note` 字段允许为空字符串 `""`！只有当你能点破关键背景、内外温差、利益博弈或边界提示（如局部个案勿外推）时才写 1 句真干货（≤55字）；若事实本身已足够清楚，直接留空 `""`，严禁为了填格子写“体现了决心/彰显了零容忍/释放了清晰导向/引发广泛关注/不仅需要更需/是一把双刃剑/行稳致远”等 AI 官腔废话！
+5. **先事实、后短评；有关联才关联**：严格按 JSON 顺序先列完三大板块事实，最后才写开篇 `synthesis_sections`（最多 2—3 条短观察，总字数 ≤320 字）。只串联真有内在因果/逻辑联系的事件，彼此无关的独立热点绝不硬凑；若今天无单一主线，诚实把 `has_clear_conclusion` 设为 `false`。
+6. **清晰标注信源性质**：未官宣的人事分析或传闻，必须将 `fact_type` 标为 `外媒分析/传闻`，与 `官方实锤` 严格区分。
 """.strip()
 
 PATROL_REPORT_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
-        "has_substantive_news": {
-            "type": "boolean",
-            "description": (
-                "本次抓取中是否存在值得推送的实质性内容（权威政经会议/官媒重磅定调/政策文件/宏观数据，或重要社会舆论与外媒涉华动态）。"
-                "仅在全天极度平淡、毫无实质信息时才设为 false。"
-            ),
-        },
-        "headline": {
-            "type": "string",
-            "description": "微信早报主标题（28字以内，凝练概括今日最重要的政经主轴与热点）",
-        },
-        "tldr_bullets": {
+        "politics_econ_items": {
             "type": "array",
-            "items": {"type": "string"},
-            "description": "4—6 条“30秒速览”要点，覆盖主板块和辅板块核心内容，每条以 🏛️ / 🔥 / 🌍 开头",
-        },
-        "core_meetings": {
-            "type": "array",
-            "description": (
-                "【核心主板块】基于《新闻联播》、《人民日报》（头版/要闻/评论）、《求是》、中国政府网最新文件、部委及宏观硬数据系统整理的国内政策环境全景。"
-                "不设死板条数上限，按实际重要报道充分展开（通常 4—8 条），确保读者能够拼出完整的当前政策趋势、政治周期信号与国内政策环境，绝不能只给 1 条。"
-            ),
+            "description": "【板块一：政经、高层论述与人事动态】≥65分入围（跳过近3天已推且无新进展的旧闻；有新进展标[续进]）。",
             "items": {
                 "type": "object",
                 "properties": {
-                    "channel": {
-                        "type": "string",
-                        "description": "权威信源标签（如“新闻联播”“人民日报头版”“人民日报评论”“求是调研”“求是文章”“中国政府网”“宏观数据”“部委动态”）",
-                    },
-                    "event": {"type": "string", "description": "会议、文章、人事变动、政策文件或宏观数据事件名"},
-                    "core_content": {"type": "string", "description": "核心增量内容：新提法、新部署、重点调研发现、人事/周期信号或硬数据"},
-                    "policy_signal": {"type": "string", "description": "政策趋势与含金量解读：区分“给钱型”与“动制度型”，说明它释放了什么政策环境信号"},
-                    "indicator_hits": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "关联的五项验真尺或关键主线标签（如“①消费税”“②投资于人”“二十一大周期”“消费生态”），无则空数组",
-                    },
-                    "source_title": {"type": "string", "description": "原始权威标题（必须来自候选池）"},
-                    "source_url": {"type": "string", "description": "直接复制候选池中的原始 URL，严禁编造"},
+                    "score": {"type": "integer", "description": "65-100；S级必须≥88且全篇总数≤3"},
+                    "grade": {"type": "string", "description": "S级 / A级 / B+级"},
+                    "score_basis": {"type": "string", "description": "极简得分依据（12-22字，如“最高层论述·新闻联播头条”或“跨3源·罕见副总理兼任”）"},
+                    "source_label": {"type": "string"},
+                    "fact_type": {"type": "string", "description": "官方实锤 | 硬数据/事件 | 外媒分析/传闻 | 全网热榜"},
+                    "polarity": {"type": "string", "description": "正向/改善 | 中性/延续 | 承压/风险 | 争议/突发"},
+                    "scope": {"type": "string", "description": "全国/宏观 | 国际/华人 | 行业/区域 | 局部个案"},
+                    "title": {"type": "string", "description": "一事一题，若是昨日事件的新进展以 [续进] 开头"},
+                    "facts": {"type": "string", "description": "仅写候选池确切提供的客观事实（1句话，30-75字，严禁脑补未出现的人名和数字）"},
+                    "note": {"type": "string", "description": "可选短评（≤55字）：只写背景/温差/博弈/边界提示；若事实已自明，必须留空字符串 \"\"，绝不凑废话"},
+                    "source_id": {"type": "integer", "description": "对应候选池编号 [N] 中的整数 N（程序自动映射原始链接）"},
                 },
-                "required": ["channel", "event", "core_content", "policy_signal", "indicator_hits", "source_title", "source_url"],
+                "required": ["score", "grade", "score_basis", "source_label", "fact_type", "polarity", "scope", "title", "facts", "note", "source_id"],
             },
         },
-        "domestic_hotspots": {
+        "global_chinese_items": {
             "type": "array",
-            "description": (
-                "【辅板块1】国内社会热点与舆论焦点。按热门程度、重要性与特殊性综合筛选多条（通常 3—5 条，绝不只挑 1 条），"
-                "涵盖民生消费体感、就业职场、行业动向、科技/重大社会事件等；坚决过滤娱乐八卦和明星绯闻。"
-            ),
+            "description": "【板块二：国际博弈与全球华人热点】≥65分入围，一事一条，绝不拼凑无关事件。",
             "items": {
                 "type": "object",
                 "properties": {
-                    "topic": {"type": "string", "description": "热点事件/舆论议题简短标题"},
-                    "heat_tag": {"type": "string", "description": "入选标签（如“民生体感”“行业异动”“舆论热议”“重大突破”“特殊信号”）"},
-                    "facts": {"type": "string", "description": "核心事实与社会关注/争议焦点"},
-                    "analysis": {"type": "string", "description": "深度分析：背后折射了怎样的经济冷暖、收入预期、治理痛点或产业趋势"},
-                    "source_title": {"type": "string", "description": "来源媒体及标题（必须来自候选池）"},
-                    "source_url": {"type": "string", "description": "直接复制候选池中的原始 URL"},
+                    "score": {"type": "integer"},
+                    "grade": {"type": "string"},
+                    "score_basis": {"type": "string"},
+                    "source_label": {"type": "string"},
+                    "fact_type": {"type": "string"},
+                    "polarity": {"type": "string"},
+                    "scope": {"type": "string"},
+                    "title": {"type": "string"},
+                    "facts": {"type": "string"},
+                    "note": {"type": "string"},
+                    "source_id": {"type": "integer"},
                 },
-                "required": ["topic", "heat_tag", "facts", "analysis", "source_title", "source_url"],
+                "required": ["score", "grade", "score_basis", "source_label", "fact_type", "polarity", "scope", "title", "facts", "note", "source_id"],
             },
         },
-        "overseas_views": {
+        "social_hot_items": {
             "type": "array",
-            "description": (
-                "【辅板块2】国外主流媒体涉华报道。按媒体分量、议题重要性与视角特殊性综合挑选多条（通常 3—5 条，绝不只挑 1 条），"
-                "尽量涵盖不同媒体与议题维度（如外贸顺差、中美关税与贸易停战评估、华尔街机构展望、科技/供应链、亚太周边互动等）。"
-            ),
+            "description": "【板块三：全网社媒热榜精选（微博/知乎/抖音/头条/百度/澎湃）】≥65分入围，一事一条，尽量覆盖多平台。",
             "items": {
                 "type": "object",
                 "properties": {
-                    "outlet": {"type": "string", "description": "外媒名称（如 Reuters / CNBC / CNN / 联合早报 / FT / Bloomberg）"},
-                    "topic": {"type": "string", "description": "用简洁中文概括该外媒报道主题"},
-                    "key_points": {"type": "string", "description": "外媒重点报道的核心事实、数据或华尔街/智库观点"},
-                    "analysis": {"type": "string", "description": "客观评析：外媒视角与国内官方口径有何“温差”？哪些值得警惕、哪些属于海外惯性叙事？"},
-                    "source_url": {"type": "string", "description": "直接复制候选池中的原始 URL"},
+                    "score": {"type": "integer"},
+                    "grade": {"type": "string"},
+                    "score_basis": {"type": "string"},
+                    "source_label": {"type": "string"},
+                    "fact_type": {"type": "string"},
+                    "polarity": {"type": "string"},
+                    "scope": {"type": "string"},
+                    "title": {"type": "string"},
+                    "facts": {"type": "string"},
+                    "note": {"type": "string"},
+                    "source_id": {"type": "integer"},
                 },
-                "required": ["outlet", "topic", "key_points", "analysis", "source_url"],
+                "required": ["score", "grade", "score_basis", "source_label", "fact_type", "polarity", "scope", "title", "facts", "note", "source_id"],
             },
         },
-        "macro_synthesis": {
-            "type": "string",
-            "description": (
-                "全景综合研判（150—260字）：先把第一板块的多个官方信号拼成清晰的“当前国内政策环境与趋势画像”"
-                "（经济定调、政治/人事周期、党报党刊舆论引导），再与第二板块民间体感、第三板块外媒外部视角交叉对照，"
-                "给出有穿透力的阶段性结论。"
-            ),
+        "day_tier": {"type": "string", "description": "重磅日 | 常规日 | 平淡日"},
+        "has_substantive_news": {"type": "boolean"},
+        "has_clear_conclusion": {"type": "boolean", "description": "多条事实之间是否真有强关联主线？若为多点并行，诚实填 false。"},
+        "honest_verdict": {"type": "string", "description": "1—2句实话定性（35-80字）。"},
+        "synthesis_sections": {
+            "type": "array",
+            "description": "【最后生成】仅 1—2 条极简短的真实关联观察（总字数 ≤320字）；没强关联的孤立热点绝不硬凑！",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "heading": {"type": "string"},
+                    "body": {"type": "string"},
+                },
+                "required": ["heading", "body"],
+            },
         },
+        "headline": {"type": "string", "description": "平实客观主标题（≤28字）"},
+        "skipped_history_note": {"type": "string", "description": "一句话说明今天跳过了哪些近3天已推过的无新进展旧闻（若无则写“无”）。"},
+        "filtered_out_note": {"type": "string", "description": "一句话说明今天筛除了哪些 <65 分的噪音。"},
     },
     "required": [
+        "politics_econ_items",
+        "global_chinese_items",
+        "social_hot_items",
+        "day_tier",
         "has_substantive_news",
+        "has_clear_conclusion",
+        "honest_verdict",
+        "synthesis_sections",
         "headline",
-        "tldr_bullets",
-        "core_meetings",
-        "domestic_hotspots",
-        "overseas_views",
-        "macro_synthesis",
+        "skipped_history_note",
+        "filtered_out_note",
     ],
 }
 
@@ -203,120 +205,143 @@ class NewsCandidate:
     published_at: Optional[datetime]
     url: str
     snippet: str = ""
+    hot_meta: str = ""
     official_direct: bool = False
+    cross_sources: List[str] = field(default_factory=list)
 
     @property
     def priority_score(self) -> int:
-        score = 20 if self.official_direct else 0
+        score = 18 if self.official_direct else 0
+        # 跨源共振硬加分：同一事件多平台同时出现权重飙升
+        if len(self.cross_sources) >= 2:
+            score += min(len(self.cross_sources) * 7, 28)
         combined = f"{self.source} {self.title}"
-        if self.track == "外媒涉华":
+        if self.track == "国际华人":
             for kw in AUTHORITATIVE_OVERSEAS:
                 if kw.lower() in combined.lower():
                     score += 12
                     break
+            if any(k in self.title for k in ("华人", "华裔", "華人", "華裔", "厨师", "廚師", "特朗普", "川普", "遇害", "遇袭", "遇襲", "欧盟", "关税", "顺差", "中欧", "中美", "日本")):
+                score += 14
+        elif self.track == "社媒热榜":
+            if any(p in self.source for p in ("微博", "知乎", "抖音", "澎湃")):
+                score += 10
+            if any(k in self.title for k in ("死刑", "巨贪", "泄题", "招聘", "供暖", "银行", "存单", "字节", "裁员", "就业", "房价", "消费", "国补", "文艺", "经济", "华人", "厨师", "日本", "美国", "航展", "石油", "AI", "社保", "养老", "不良资产", "考研", "研究生")):
+                score += 14
+            if any(k in self.title for k in ("拜仁", "马刺", "灰熊", "NBA", "WTT", "欧冠", "英超", "穿搭", "甜品", "演唱会", "综艺", "男足", "KPL")):
+                score -= 22
         else:
-            for kw in AUTHORITATIVE_DOMESTIC:
-                if kw in combined:
-                    score += 10
-                    break
-        if any(
-            k in self.title
-            for k in (
-                "政治局会议", "中央经济工作会议", "国务院常务会议", "国常会",
-                "党外人士座谈会", "二十一大", "财经委员会", "深改委", "政府工作报告",
-                "预算报告", "求是", "评论员", "消费税", "投资于人", "扩大内需",
-                "促消费", "供强需弱", "就业优先", "人事", "职务调整", "贸易顺差",
-                "CPI", "PPI", "社零", "胖东来", "超算", "人工智能",
-                "trade surplus", "Politburo", "stimulus", "deflation", "tariff", "Goldman",
-            )
-        ):
-            score += 8
+            if any(k in self.source for k in ("联合早报", "BBC", "纽约时报", "紐約時報", "人民日报", "新闻联播", "求是")):
+                score += 14
+            if any(k in self.title for k in ("政治局", "经济工作", "党外人士", "二十一大", "张国清", "張國清", "胡海峰", "陈吉宁", "陳吉寧", "上海", "职务调整", "文艺", "文藝", "求是", "评论员", "消费税", "涉企收费", "价格战", "地方保护", "华发", "地方债", "PPI", "CPI", "顺差", "以旧换新", "电力")):
+                score += 14
         return score
 
 
 @dataclass
-class MeetingItem:
-    channel: str
-    event: str
-    core_content: str
-    policy_signal: str
-    indicator_hits: List[str] = field(default_factory=list)
-    source_title: str = ""
-    source_url: str = ""
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "MeetingItem":
-        return cls(
-            channel=str(data.get("channel", "权威动态")).strip(),
-            event=str(data.get("event", "")).strip(),
-            core_content=str(data.get("core_content", "")).strip(),
-            policy_signal=str(data.get("policy_signal", "")).strip(),
-            indicator_hits=[str(x).strip() for x in (data.get("indicator_hits") or []) if str(x).strip()],
-            source_title=str(data.get("source_title", "")).strip(),
-            source_url=str(data.get("source_url", "")).strip(),
-        )
-
-
-@dataclass
-class HotspotItem:
-    topic: str
-    heat_tag: str
+class PanoramaItem:
+    score: int
+    grade: str
+    score_basis: str
+    source_label: str
+    fact_type: str
+    polarity: str
+    scope: str
+    title: str
     facts: str
-    analysis: str
-    source_title: str = ""
+    note: str
     source_url: str = ""
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "HotspotItem":
-        return cls(
-            topic=str(data.get("topic", "")).strip(),
-            heat_tag=str(data.get("heat_tag", "舆论焦点")).strip(),
-            facts=str(data.get("facts", "")).strip(),
-            analysis=str(data.get("analysis", "")).strip(),
-            source_title=str(data.get("source_title", "")).strip(),
-            source_url=str(data.get("source_url", "")).strip(),
-        )
 
 
 @dataclass
-class OverseasItem:
-    outlet: str
-    topic: str
-    key_points: str
-    analysis: str
-    source_url: str = ""
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "OverseasItem":
-        return cls(
-            outlet=str(data.get("outlet", "")).strip(),
-            topic=str(data.get("topic", "")).strip(),
-            key_points=str(data.get("key_points", "")).strip(),
-            analysis=str(data.get("analysis", "")).strip(),
-            source_url=str(data.get("source_url", "")).strip(),
-        )
+class SynthesisSection:
+    heading: str
+    body: str
 
 
 @dataclass
 class PatrolReport:
+    politics_econ_items: List[PanoramaItem]
+    global_chinese_items: List[PanoramaItem]
+    social_hot_items: List[PanoramaItem]
+    day_tier: str
     has_substantive_news: bool
+    has_clear_conclusion: bool
+    honest_verdict: str
+    synthesis_sections: List[SynthesisSection]
     headline: str
-    tldr_bullets: List[str] = field(default_factory=list)
-    core_meetings: List[MeetingItem] = field(default_factory=list)
-    domestic_hotspots: List[HotspotItem] = field(default_factory=list)
-    overseas_views: List[OverseasItem] = field(default_factory=list)
-    macro_synthesis: str = ""
+    skipped_history_note: str
+    filtered_out_note: str
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "PatrolReport":
+    def from_dict(cls, data: Dict[str, Any], id_to_url: Optional[Dict[int, str]] = None) -> "PatrolReport":
+        id_map = id_to_url or {}
+
+        def _int(v: Any, default: int = 70) -> int:
+            try:
+                return int(v)
+            except Exception:
+                return default
+
+        def _parse_list(key: str) -> List[PanoramaItem]:
+            out: List[PanoramaItem] = []
+            for x in (data.get(key) or []):
+                if not isinstance(x, dict):
+                    continue
+                sc = _int(x.get("score", 0))
+                if sc < 65:
+                    continue
+                grade = "S级" if sc >= 88 else ("A级" if sc >= 74 else "B+级")
+                sid = _int(x.get("source_id", 0), 0)
+                url = id_map.get(sid, "") or str(x.get("source_url", "")).strip()
+                out.append(
+                    PanoramaItem(
+                        score=sc,
+                        grade=grade,
+                        score_basis=str(x.get("score_basis", "")).strip(),
+                        source_label=str(x.get("source_label", "")).strip(),
+                        fact_type=str(x.get("fact_type", "硬数据/事件")).strip(),
+                        polarity=str(x.get("polarity", "中性/延续")).strip(),
+                        scope=str(x.get("scope", "局部个案")).strip(),
+                        title=str(x.get("title", "")).strip(),
+                        facts=str(x.get("facts", "")).strip(),
+                        note=str(x.get("note", "")).strip(),
+                        source_url=url,
+                    )
+                )
+            out.sort(key=lambda item: item.score, reverse=True)
+            return out
+
+        pe = _parse_list("politics_econ_items")
+        gc = _parse_list("global_chinese_items")
+        sh = _parse_list("social_hot_items")
+
+        # 硬约束 S 级稀缺上限：全篇最多保留得分最高的 3 条 S 级，超出者自动降为 A 级（87分封顶）
+        all_s = [it for it in (pe + gc + sh) if it.grade == "S级"]
+        if len(all_s) > 3:
+            all_s.sort(key=lambda it: it.score, reverse=True)
+            for demote in all_s[3:]:
+                demote.grade = "A级"
+                demote.score = min(demote.score, 87)
+
+        secs = [
+            SynthesisSection(heading=str(x.get("heading", "")).strip(), body=str(x.get("body", "")).strip())
+            for x in (data.get("synthesis_sections") or [])
+            if isinstance(x, dict) and str(x.get("body", "")).strip()
+        ]
+        has_any = bool(pe or gc or sh)
         return cls(
-            has_substantive_news=bool(data.get("has_substantive_news", False)),
+            politics_econ_items=pe,
+            global_chinese_items=gc,
+            social_hot_items=sh,
+            day_tier=str(data.get("day_tier", "常规日" if has_any else "平淡日")).strip(),
+            has_substantive_news=bool(data.get("has_substantive_news", has_any)) and has_any,
+            has_clear_conclusion=bool(data.get("has_clear_conclusion", False)),
+            honest_verdict=str(data.get("honest_verdict", "")).strip(),
+            synthesis_sections=secs,
             headline=str(data.get("headline", "")).strip(),
-            tldr_bullets=[str(x).strip() for x in (data.get("tldr_bullets") or []) if str(x).strip()],
-            core_meetings=[MeetingItem.from_dict(x) for x in (data.get("core_meetings") or []) if isinstance(x, dict)],
-            domestic_hotspots=[HotspotItem.from_dict(x) for x in (data.get("domestic_hotspots") or []) if isinstance(x, dict)],
-            overseas_views=[OverseasItem.from_dict(x) for x in (data.get("overseas_views") or []) if isinstance(x, dict)],
-            macro_synthesis=str(data.get("macro_synthesis", "")).strip(),
+            skipped_history_note=str(data.get("skipped_history_note", "无")).strip(),
+            filtered_out_note=str(data.get("filtered_out_note", "")).strip(),
         )
 
 
@@ -353,12 +378,43 @@ def _http_get_with_retry(url: str, timeout: int = 15, retries: int = 2) -> reque
     raise last_exc
 
 
-# ---------------------------------------------------------------------------
-# 官媒官网直抓模块：新闻联播 + 人民日报 + 求是网 + 中国政府网
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# 0、近 3 天历史已推清单加载（解决跨日重复推送！）
+# ===========================================================================
+
+def load_recent_pushed_history(today: datetime, lookback_days: int = 3) -> str:
+    """从《经济会议台账.md》提取近 3 个历史日期（严格早于今天）的已推事件标题。"""
+    if not LEDGER_PATH.exists():
+        return "（尚无历史推送记录。）"
+    content = LEDGER_PATH.read_text(encoding="utf-8")
+    today_str = today.strftime("%Y-%m-%d")
+    cutoff_str = (today - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+
+    sections = re.split(r"(?m)(?=^## \d{4}-\d{2}-\d{2})", content)
+    history_lines: List[str] = []
+    for sec in sections:
+        m = re.match(r"^## (\d{4}-\d{2}-\d{2})[^\n]*", sec)
+        if not m:
+            continue
+        d = m.group(1)
+        if d >= today_str or d < cutoff_str:
+            continue
+        # 提取该日所有粗体条目标题或事件名
+        titles = re.findall(r"(?m)^\*\*\d+\.\s*(?:\[[^\]]+\]\s*)*(.+?)\*\*", sec)
+        events = re.findall(r"(?m)^-\s*\*\*事件\*\*：(.+)$", sec)
+        day_items = [re.sub(r"\s*\[原文\]\([^)]+\)", "", t).strip() for t in (titles + events)]
+        if day_items:
+            history_lines.append(f"- {d} 已推送：")
+            for item in day_items[:18]:
+                history_lines.append(f"  * {item}")
+    return "\n".join(history_lines) if history_lines else "（近 3 天无历史推送记录。）"
+
+
+# ===========================================================================
+# 一、多源直抓模块（官媒 + 早报4频道 + 6大社媒热榜 + 港台/海外华人/外媒RSS）
+# ===========================================================================
 
 def fetch_xinwen_lianbo(today: datetime) -> List[NewsCandidate]:
-    """直抓央视网《新闻联播》最新一期完整目录（优先今天，未播则取昨天）。"""
     results: List[NewsCandidate] = []
     for delta in (0, 1):
         dt = today - timedelta(days=delta)
@@ -376,14 +432,12 @@ def fetch_xinwen_lianbo(today: datetime) -> List[NewsCandidate]:
             seen: set[str] = set()
             for href, raw_t in pairs:
                 title = _clean_html(raw_t).replace("[视频]", "").strip()
-                if not title or title in seen:
-                    continue
-                if title.startswith("《新闻联播》") or "二十四节气" in title:
+                if not title or title in seen or title.startswith("《新闻联播》") or "二十四节气" in title:
                     continue
                 seen.add(title)
                 results.append(
                     NewsCandidate(
-                        track="政经权威",
+                        track="政经人事",
                         title=title,
                         source=f"新闻联播({dt.strftime('%m-%d')})",
                         published_at=dt.replace(hour=19, minute=0, second=0, microsecond=0),
@@ -392,14 +446,13 @@ def fetch_xinwen_lianbo(today: datetime) -> List[NewsCandidate]:
                     )
                 )
             if results:
-                break  # 拿到最新一期完整联播即可
+                break
         except Exception as exc:
-            print(f"[抓取警告] 新闻联播({dstr}) 抓取失败: {exc}", file=sys.stderr)
+            print(f"[抓取警告] 新闻联播({dstr}) 失败: {exc}", file=sys.stderr)
     return results
 
 
 def fetch_peoples_daily(today: datetime) -> List[NewsCandidate]:
-    """直抓《人民日报》官方电子版（当日+昨日的 01头版、02要闻、05评论版）。"""
     results: List[NewsCandidate] = []
     sections = [
         ("node_01.html", "人民日报·头版"),
@@ -409,7 +462,6 @@ def fetch_peoples_daily(today: datetime) -> List[NewsCandidate]:
     for delta in (0, 1):
         dt = today - timedelta(days=delta)
         dpath = dt.strftime("%Y%m/%d")
-        got_day = False
         for node, label in sections:
             url = f"http://paper.people.com.cn/rmrb/pc/layout/{dpath}/{node}"
             try:
@@ -425,36 +477,30 @@ def fetch_peoples_daily(today: datetime) -> List[NewsCandidate]:
                     title = _clean_html(raw_t)
                     if not title or title == "图片报道":
                         continue
-                    full_url = urllib.parse.urljoin(url, href)
                     results.append(
                         NewsCandidate(
-                            track="政经权威",
+                            track="政经人事",
                             title=title,
                             source=f"{label}({dt.strftime('%m-%d')})",
                             published_at=dt.replace(hour=7, minute=0, second=0, microsecond=0),
-                            url=full_url,
+                            url=urllib.parse.urljoin(url, href),
                             official_direct=True,
                         )
                     )
-                    got_day = True
             except Exception as exc:
-                print(f"[抓取警告] 人民日报({dpath}/{node}) 抓取失败: {exc}", file=sys.stderr)
-        if got_day and delta == 0 and len(results) >= 10:
-            break  # 当日三版已齐全则足够，不混入过多昨日旧版
+                print(f"[抓取警告] 人民日报({dpath}/{node}) 失败: {exc}", file=sys.stderr)
     return results
 
 
-def fetch_gov_cn_official(max_age_hours: int, today: datetime) -> List[NewsCandidate]:
-    """直抓中国政府网最新政策文件 JSON + 要闻页。"""
+def fetch_gov_cn_official(today: datetime) -> List[NewsCandidate]:
     results: List[NewsCandidate] = []
-    # 政策文件按 7 天回看（红头文件发布频次低、含金量极高）
     policy_cutoff = (today - timedelta(days=7)).date()
     try:
         resp = _http_get_with_retry("https://www.gov.cn/zhengce/zuixin/ZUIXINZHENGCE.json", timeout=12, retries=1)
         resp.encoding = "utf-8"
         items = resp.json()
         if isinstance(items, list):
-            for it in items[:25]:
+            for it in items[:15]:
                 title = _clean_html(str(it.get("TITLE", "")))
                 url = str(it.get("URL", "")).strip()
                 pub_str = str(it.get("DOCRELPUBTIME", "")).strip()[:10]
@@ -470,87 +516,266 @@ def fetch_gov_cn_official(max_age_hours: int, today: datetime) -> List[NewsCandi
                         pass
                 results.append(
                     NewsCandidate(
-                        track="政经权威",
+                        track="政经人事",
                         title=title,
-                        source="中国政府网·最新政策",
+                        source="中国政府网·政策",
                         published_at=dt,
                         url=url,
                         official_direct=True,
                     )
                 )
     except Exception as exc:
-        print(f"[抓取警告] 中国政府网政策JSON抓取失败: {exc}", file=sys.stderr)
+        print(f"[抓取警告] 中国政府网政策JSON失败: {exc}", file=sys.stderr)
+    return results
 
-    # 要闻页
-    yaowen_url = "https://www.gov.cn/yaowen/liebiao/index.htm"
-    cutoff_date = (today - timedelta(hours=max_age_hours)).date()
+
+def fetch_wscn_lives(today: datetime) -> List[NewsCandidate]:
+    results: List[NewsCandidate] = []
     try:
-        resp = _http_get_with_retry(yaowen_url, timeout=12, retries=1)
-        resp.encoding = "utf-8"
-        pattern = re.compile(
-            r'<a[^>]+href="([^"]+)"[^>]*>([^<]{6,120})</a>\s*</h4>\s*<span[^>]*>(\d{4}-\d{2}-\d{2})</span>',
-            re.IGNORECASE,
+        resp = _http_get_with_retry(
+            "https://api-one-wscn.awtmt.com/apiv1/content/lives?channel=global-channel&limit=30",
+            timeout=10,
+            retries=1,
         )
-        for href, raw_title, date_str in pattern.findall(resp.text):
-            try:
-                dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=BJT)
-            except ValueError:
-                continue
-            if dt.date() < cutoff_date:
-                continue
-            title = _clean_html(raw_title)
+        for it in resp.json().get("data", {}).get("items", []):
+            txt = _clean_html(str(it.get("content_text") or ""))
+            title = _clean_html(str(it.get("title") or "")) or txt[:65]
+            uri = str(it.get("uri") or "https://wallstreetcn.com/live/global")
+            ts = it.get("display_time")
+            dt = datetime.fromtimestamp(ts, tz=BJT) if isinstance(ts, (int, float)) else today
+            if title and any(k in (title + txt) for k in ("中国", "央行", "财政", "发改委", "统计局", "海关", "商务部", "香港", "人民币", "A股", "楼市", "出口", "顺差", "关税", "欧盟", "中美", "CPI", "PPI", "GDP", "科技", "AI")):
+                results.append(
+                    NewsCandidate(
+                        track="政经人事",
+                        title=title,
+                        source="华尔街见闻",
+                        published_at=dt,
+                        url=uri,
+                        snippet=txt[:180] if txt != title else "",
+                    )
+                )
+    except Exception as exc:
+        print(f"[抓取警告] 华尔街见闻失败: {exc}", file=sys.stderr)
+    return results
+
+
+def fetch_zaobao_all(today: datetime) -> List[NewsCandidate]:
+    results: List[NewsCandidate] = []
+    pages = [
+        ("https://www.zaobao.com/realtime/china", "联合早报·即时中国", "政经人事"),
+        ("https://www.zaobao.com/news/china", "联合早报·中国", "政经人事"),
+        ("https://www.zaobao.com/finance/china", "联合早报·中国财经", "政经人事"),
+        ("https://www.zaobao.com/forum/views", "联合早报·言论", "国际华人"),
+    ]
+    cutoff = (today - timedelta(days=3)).date()
+    seen_urls: set[str] = set()
+    for page_url, label, default_track in pages:
+        try:
+            resp = _http_get_with_retry(page_url, timeout=15, retries=1)
+            resp.encoding = "utf-8"
+            pairs = re.findall(
+                r'href="(/(?:realtime|news|finance|forum)/(?:china|views)/story(\d{8})-\d+)"[^>]*>(?:<[^>]+>)*([^<]{6,100})',
+                resp.text,
+            )
+            for href, ymd, raw_t in pairs:
+                full_url = "https://www.zaobao.com" + href
+                if full_url in seen_urls:
+                    continue
+                title = _clean_html(raw_t)
+                if len(title) < 6:
+                    continue
+                try:
+                    dt = datetime.strptime(ymd, "%Y%m%d").replace(tzinfo=BJT)
+                    if dt.date() < cutoff:
+                        continue
+                except ValueError:
+                    dt = today
+                seen_urls.add(full_url)
+                track = (
+                    "国际华人"
+                    if any(k in title for k in ("美", "欧", "日", "澳", "俄", "印", "台", "华裔", "华人", "特朗普", "贸易", "情报", "移民"))
+                    else default_track
+                )
+                results.append(
+                    NewsCandidate(
+                        track=track,
+                        title=title,
+                        source=label,
+                        published_at=dt,
+                        url=full_url,
+                        official_direct=True,
+                    )
+                )
+        except Exception as exc:
+            print(f"[抓取警告] {label} 直抓失败: {exc}", file=sys.stderr)
+    return results
+
+
+def fetch_social_hotlists(today: datetime) -> List[NewsCandidate]:
+    results: List[NewsCandidate] = []
+
+    try:
+        rw = _http_get_with_retry("https://60s.viki.moe/v2/weibo", timeout=12, retries=1).json()
+        for rank, x in enumerate((rw.get("data") or [])[:35], 1):
+            title = _clean_html(str(x.get("title") or ""))
+            hv = x.get("hot_value")
+            url = str(x.get("link") or f"https://s.weibo.com/weibo?q={urllib.parse.quote(title)}")
+            hot_str = f"微博第{rank}·{int(hv)//10000}万" if isinstance(hv, (int, float)) and hv >= 10000 else f"微博第{rank}"
             if title:
                 results.append(
                     NewsCandidate(
-                        track="政经权威",
+                        track="社媒热榜",
                         title=title,
-                        source="中国政府网·要闻",
-                        published_at=dt,
-                        url=urllib.parse.urljoin(yaowen_url, href),
+                        source="微博热搜",
+                        published_at=today,
+                        url=url,
+                        hot_meta=hot_str,
                         official_direct=True,
                     )
                 )
     except Exception as exc:
-        print(f"[抓取警告] 中国政府网要闻抓取失败: {exc}", file=sys.stderr)
+        print(f"[抓取警告] 微博热搜失败: {exc}", file=sys.stderr)
+
+    time.sleep(1.5)
+
+    try:
+        rz = _http_get_with_retry("https://60s.viki.moe/v2/zhihu", timeout=12, retries=1).json()
+        for rank, x in enumerate((rz.get("data") or [])[:30], 1):
+            title = _clean_html(str(x.get("title") or ""))
+            detail = _clean_html(str(x.get("detail") or ""))
+            url = str(x.get("link") or "https://www.zhihu.com/hot")
+            hv_desc = str(x.get("hot_value_desc") or f"知乎第{rank}")
+            if title:
+                results.append(
+                    NewsCandidate(
+                        track="社媒热榜",
+                        title=title,
+                        source="知乎热榜",
+                        published_at=today,
+                        url=url,
+                        snippet=detail[:180],
+                        hot_meta=f"知乎第{rank}·{hv_desc}",
+                        official_direct=True,
+                    )
+                )
+    except Exception as exc:
+        print(f"[抓取警告] 知乎热榜失败: {exc}", file=sys.stderr)
+
+    try:
+        rd = _http_get_with_retry("https://aweme.snssdk.com/aweme/v1/hot/search/list/", timeout=12, retries=1).json()
+        for rank, x in enumerate((rd.get("data", {}).get("word_list") or [])[:35], 1):
+            word = _clean_html(str(x.get("word") or ""))
+            hv = x.get("hot_value")
+            hot_str = f"抖音第{rank}·{int(hv)//10000}万" if isinstance(hv, (int, float)) and hv >= 10000 else f"抖音第{rank}"
+            if word:
+                results.append(
+                    NewsCandidate(
+                        track="社媒热榜",
+                        title=word,
+                        source="抖音热榜",
+                        published_at=today,
+                        url=f"https://www.douyin.com/search/{urllib.parse.quote(word)}",
+                        hot_meta=hot_str,
+                        official_direct=True,
+                    )
+                )
+    except Exception as exc:
+        print(f"[抓取警告] 抖音官方热榜失败: {exc}", file=sys.stderr)
+
+    try:
+        rb = _http_get_with_retry("https://top.baidu.com/api/board?platform=wise&tab=realtime", timeout=10, retries=1).json()
+        for rank, x in enumerate(rb["data"]["cards"][0]["content"][0]["content"][:30], 1):
+            word = _clean_html(str(x.get("word") or ""))
+            desc = _clean_html(str(x.get("desc") or ""))
+            url = str(x.get("url") or f"https://www.baidu.com/s?wd={urllib.parse.quote(word)}")
+            if word:
+                results.append(
+                    NewsCandidate(
+                        track="社媒热榜",
+                        title=word,
+                        source="百度热搜",
+                        published_at=today,
+                        url=url,
+                        snippet=desc[:160],
+                        hot_meta=f"百度第{rank}",
+                    )
+                )
+    except Exception as exc:
+        print(f"[抓取警告] 百度热搜失败: {exc}", file=sys.stderr)
+
+    try:
+        rt = _http_get_with_retry("https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc", timeout=10, retries=1).json()
+        for rank, x in enumerate((rt.get("data") or [])[:30], 1):
+            title = _clean_html(str(x.get("Title") or ""))
+            hot_val = x.get("HotValue")
+            cid = str(x.get("ClusterIdStr") or x.get("ClusterId") or "").strip()
+            raw_url = str(x.get("Url") or "")
+            url = f"https://www.toutiao.com/trending/{cid}/" if cid else raw_url.split("?", 1)[0]
+            hot_str = f"头条第{rank}·{int(hot_val)//10000}万" if hot_val and str(hot_val).isdigit() else f"头条第{rank}"
+            if title and url:
+                results.append(
+                    NewsCandidate(
+                        track="社媒热榜",
+                        title=title,
+                        source="头条热榜",
+                        published_at=today,
+                        url=url,
+                        hot_meta=hot_str,
+                    )
+                )
+    except Exception as exc:
+        print(f"[抓取警告] 头条热榜失败: {exc}", file=sys.stderr)
+
+    try:
+        rp = _http_get_with_retry("https://cache.thepaper.cn/contentapi/wwwIndex/rightSidebar", timeout=10, retries=1).json()
+        for rank, x in enumerate((rp.get("data", {}).get("hotNews") or [])[:20], 1):
+            title = _clean_html(str(x.get("name") or ""))
+            cid = str(x.get("contId") or "")
+            url = f"https://www.thepaper.cn/newsDetail_forward_{cid}" if cid else "https://www.thepaper.cn/"
+            if title:
+                results.append(
+                    NewsCandidate(
+                        track="社媒热榜",
+                        title=title,
+                        source="澎湃热榜",
+                        published_at=today,
+                        url=url,
+                        hot_meta=f"澎湃第{rank}",
+                        official_direct=True,
+                    )
+                )
+    except Exception as exc:
+        print(f"[抓取警告] 澎湃热榜失败: {exc}", file=sys.stderr)
+
     return results
 
 
 def _rss_specs(mode: str) -> List[tuple[str, str, str, str, str, int, bool]]:
-    """返回 [(track, query, hl, gl, ceid, max_age_hours, official_direct), ...]。"""
+    base_social_overseas = [
+        ("政经人事", "北京 OR 上海 OR 政治局 OR 人事 OR 市委书记 OR 中共 OR 习近平 when:3d", "zh-Hant", "HK", "HK:zh-Hant", 72, True),
+        ("国际华人", "华人 OR 华裔 OR 遇害 OR 遇袭 OR 侨联 特朗普 OR 美国 OR 日本 OR 纽约 when:3d", "zh-CN", "CN", "CN:zh-Hans", 72, True),
+        ("国际华人", "華人 OR 華裔 OR 特朗普 OR 川普 遇害 OR 遇襲 OR 中美 OR 中歐 when:3d", "zh-Hant", "HK", "HK:zh-Hant", 72, True),
+        ("国际华人", "(China OR Beijing) (economy OR Politburo OR Xi OR stimulus OR tariff OR trade OR exports OR deflation OR property OR tech OR EU OR Trump) when:2d", "en-US", "US", "US:en", 48, False),
+        ("社媒热榜", "小红书 热议 OR 爆火 OR 刷屏 OR 争议 when:2d", "zh-CN", "CN", "CN:zh-Hans", 48, False),
+    ]
     if mode == "review_cewc":
         return [
-            ("政经权威", "中央经济工作会议 公报 全文 when:14d", "zh-CN", "CN", "CN:zh-Hans", 14 * 24, True),
-            ("政经权威", "中央经济工作会议 扩大内需 OR 消费税 OR 投资于人 OR 居民增收 OR 内卷 when:14d", "zh-CN", "CN", "CN:zh-Hans", 14 * 24, False),
-            ("政经权威", "site:qstheory.cn when:14d", "zh-CN", "CN", "CN:zh-Hans", 14 * 24, True),
-            ("社会舆论", "中央经济工作会议 民生 OR 就业 OR 房价 OR 消费 热议 when:7d", "zh-CN", "CN", "CN:zh-Hans", 7 * 24, False),
-            ("外媒涉华", "(China OR Beijing) (Central Economic Work Conference OR stimulus OR economy OR tariff) when:10d", "en-US", "US", "US:en", 10 * 24, False),
-        ]
+            ("政经人事", "中央经济工作会议 公报 全文 when:14d", "zh-CN", "CN", "CN:zh-Hans", 14 * 24, True),
+            ("政经人事", "site:qstheory.cn when:14d", "zh-CN", "CN", "CN:zh-Hans", 14 * 24, True),
+        ] + base_social_overseas
     if mode == "review_npc_report":
         return [
-            ("政经权威", "政府工作报告 全文 GDP 预期目标 when:10d", "zh-CN", "CN", "CN:zh-Hans", 10 * 24, True),
-            ("政经权威", "政府工作报告 扩大内需 OR 消费税 OR 投资于人 OR 居民增收 when:10d", "zh-CN", "CN", "CN:zh-Hans", 10 * 24, False),
-            ("政经权威", "site:qstheory.cn when:14d", "zh-CN", "CN", "CN:zh-Hans", 14 * 24, True),
-            ("社会舆论", "两会 政府工作报告 民生 OR 就业 OR 养老 OR 教育 热议 when:7d", "zh-CN", "CN", "CN:zh-Hans", 7 * 24, False),
-            ("外媒涉华", "(China OR Beijing) (NPC OR government work report OR GDP target) when:7d", "en-US", "US", "US:en", 7 * 24, False),
-        ]
+            ("政经人事", "政府工作报告 全文 GDP 预期目标 when:10d", "zh-CN", "CN", "CN:zh-Hans", 10 * 24, True),
+            ("政经人事", "site:qstheory.cn when:14d", "zh-CN", "CN", "CN:zh-Hans", 14 * 24, True),
+        ] + base_social_overseas
     if mode == "review_budget":
         return [
-            ("政经权威", "中央和地方预算草案 报告 支出 when:10d", "zh-CN", "CN", "CN:zh-Hans", 10 * 24, True),
-            ("政经权威", "预算报告 教育 医疗 养老 消费税 财政支出 when:10d", "zh-CN", "CN", "CN:zh-Hans", 10 * 24, False),
-            ("政经权威", "site:qstheory.cn when:14d", "zh-CN", "CN", "CN:zh-Hans", 14 * 24, True),
-            ("外媒涉华", "(China OR Beijing) (budget OR fiscal deficit OR stimulus spending) when:7d", "en-US", "US", "US:en", 7 * 24, False),
-        ]
-    # daily 默认多轨全覆盖（《求是》是半月刊，给 10 天窗口防漏刊发）
+            ("政经人事", "中央和地方预算草案 报告 支出 when:10d", "zh-CN", "CN", "CN:zh-Hans", 10 * 24, True),
+        ] + base_social_overseas
     return [
-        ("政经权威", "site:qstheory.cn 经济 OR 消费 OR 内需 OR 改革 OR 平台 OR 治理 OR 调研 when:10d", "zh-CN", "CN", "CN:zh-Hans", 10 * 24, True),
-        ("政经权威", "中央政治局会议 OR 国务院常务会议 OR 中央经济工作会议 OR 中央财经委员会 OR 中央深改委 when:2d", "zh-CN", "CN", "CN:zh-Hans", 48, False),
-        ("政经权威", "国家发改委 OR 财政部 OR 中国人民银行 OR 商务部 OR 住建部 OR 证监会 政策 OR 发布会 when:2d", "zh-CN", "CN", "CN:zh-Hans", 48, False),
-        ("宏观市场", "中国 贸易顺差 OR 进出口 OR CPI OR PPI OR 社零 OR 房地产 OR A股 OR 人民币 when:2d", "zh-CN", "CN", "CN:zh-Hans", 48, False),
-        ("社会舆论", "中国 消费 OR 国补 OR 房价 OR 社保 OR 养老 OR 就业 OR 医疗 OR 教育 热议 OR 关注 when:2d", "zh-CN", "CN", "CN:zh-Hans", 48, False),
-        ("社会舆论", "中国 裁员 OR 内卷 OR 民营企业 OR 新能源 OR AI OR 航展 OR 职场 引发关注 OR 热议 when:2d", "zh-CN", "CN", "CN:zh-Hans", 48, False),
-        ("外媒涉华", "(China OR Beijing) (economy OR Politburo OR stimulus OR tariff OR trade OR exports OR deflation OR property OR tech OR AI) when:2d", "en-US", "US", "US:en", 48, False),
-        ("外媒涉华", "中国经济 OR 政治局会议 OR 中国外贸 OR 中美关系 OR 贸易顺差 when:2d", "zh-Hans", "SG", "SG:zh-Hans", 48, False),
-    ]
+        ("政经人事", "site:qstheory.cn 经济 OR 消费 OR 内需 OR 改革 OR 文艺 OR 治理 OR 调研 when:10d", "zh-CN", "CN", "CN:zh-Hans", 10 * 24, True),
+        ("政经人事", "中央政治局会议 OR 国务院常务会议 OR 中央经济工作会议 OR 国家发改委 OR 财政部 OR 央行 when:2d", "zh-CN", "CN", "CN:zh-Hans", 48, False),
+    ] + base_social_overseas
 
 
 def fetch_google_news_rss(
@@ -608,42 +833,146 @@ def fetch_google_news_rss(
                         source=source or "新闻源",
                         published_at=pub_dt,
                         url=link,
-                        snippet=desc[:180] if desc and desc != raw_title else "",
+                        snippet=desc[:150] if desc and desc != raw_title else "",
                         official_direct=official_direct,
                     )
                 )
     except Exception as exc:
-        print(f"[抓取警告] [{track}] RSS ({query[:22]}...) 失败: {exc}", file=sys.stderr)
+        print(f"[抓取警告] [{track}] RSS ({query[:20]}...) 失败: {exc}", file=sys.stderr)
     return results
 
 
-def collect_news_candidates(mode: str, today: datetime) -> Dict[str, List[NewsCandidate]]:
+# ===========================================================================
+# 二、硬计算「跨源共振度」 + 并发直抓高优正文导语（防脑补！）
+# ===========================================================================
+
+def _title_tokens(title: str) -> Set[str]:
+    """提取中文 2-gram 与英文词作为轻量跨源匹配指纹（过滤极泛词）。"""
+    stop = {"中国", "美国", "今日", "最新", "回应", "发布", "经济", "发展", "工作", "公司", "媒体", "消息", "新闻", "报道"}
+    zh = re.findall(r"[\u4e00-\u9fff]{2,}", title)
+    tokens: Set[str] = set()
+    for seg in zh:
+        for i in range(len(seg) - 1):
+            bg = seg[i : i + 2]
+            if bg not in stop:
+                tokens.add(bg)
+    for en in re.findall(r"[A-Za-z]{4,}", title.lower()):
+        if en not in {"china", "chinese", "beijing", "news", "says", "after", "with", "from", "that", "this"}:
+            tokens.add(en)
+    return tokens
+
+
+def annotate_cross_source_resonance(all_items: List[NewsCandidate]) -> None:
+    """统计每条候选在多少个不同来源/平台同时被报道，标注客观跨源共振度。"""
+    token_sets = [_title_tokens(c.title) for c in all_items]
+    for i, c in enumerate(all_items):
+        t_i = token_sets[i]
+        if len(t_i) < 3:
+            continue
+        matched_sources: Set[str] = {c.source.split("(")[0].split("·")[0]}
+        for j, other in enumerate(all_items):
+            if i == j:
+                continue
+            src_j = other.source.split("(")[0].split("·")[0]
+            if src_j in matched_sources:
+                continue
+            t_j = token_sets[j]
+            if not t_j:
+                continue
+            overlap = len(t_i & t_j)
+            ratio = overlap / min(len(t_i), len(t_j))
+            if overlap >= 3 and ratio >= 0.35:
+                matched_sources.add(src_j)
+        if len(matched_sources) >= 2:
+            c.cross_sources = sorted(matched_sources)[:6]
+
+
+def _fetch_page_lead(url: str) -> str:
+    """抓取官网/媒体的 meta description 或首段导语（≤240字），防止模型只看标题脑补。"""
+    try:
+        resp = requests.get(url, headers=HTTP_HEADERS, timeout=5)
+        if resp.status_code != 200:
+            return ""
+        resp.encoding = resp.apparent_encoding or "utf-8"
+        text = resp.text[:40000]
+        # 优先取 meta description / og:description
+        for pat in (
+            r'<meta[^>]+(?:name|property)=["\'](?:description|og:description)["\'][^>]+content=["\']([^"\']{20,300})["\']',
+            r'<meta[^>]+content=["\']([^"\']{20,300})["\'][^>]+(?:name|property)=["\'](?:description|og:description)["\']',
+        ):
+            m = re.search(pat, text, re.IGNORECASE)
+            if m:
+                desc = _clean_html(m.group(1))
+                if len(desc) >= 20 and "联合早报" not in desc[:8]:
+                    return desc[:220]
+        # 次选正文首段 <p>
+        paras = [
+            _clean_html(p)
+            for p in re.findall(r"<p[^>]*>(.*?)</p>", text, re.IGNORECASE | re.S)
+        ]
+        good = [p for p in paras if len(p) >= 30 and not any(x in p for x in ("版权", "备案", "ICP", "点击查看", "客户端"))]
+        if good:
+            return " ".join(good[:2])[:220]
+    except Exception:
+        return ""
+    return ""
+
+
+def enrich_top_snippets(buckets: Dict[str, List[NewsCandidate]], max_fetch: int = 18) -> int:
+    """并发为可直连的高优新闻（人民日报/联合早报/澎湃/政府网）补充真实正文导语。"""
+    allow_domains = ("paper.people.com.cn", "www.zaobao.com", "www.thepaper.cn", "www.gov.cn")
+    targets: List[NewsCandidate] = []
+    for track in ("政经人事", "国际华人", "社媒热榜"):
+        for c in buckets.get(track, [])[:12]:
+            if not c.snippet and any(d in c.url for d in allow_domains):
+                targets.append(c)
+            if len(targets) >= max_fetch:
+                break
+        if len(targets) >= max_fetch:
+            break
+
+    enriched = 0
+    if not targets:
+        return 0
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        future_map = {pool.submit(_fetch_page_lead, c.url): c for c in targets}
+        for fut in as_completed(future_map):
+            lead = fut.result()
+            if lead:
+                future_map[fut].snippet = lead
+                enriched += 1
+    return enriched
+
+
+def collect_news_candidates(mode: str, today: datetime) -> tuple[Dict[str, List[NewsCandidate]], int]:
     buckets: Dict[str, List[NewsCandidate]] = {
-        "政经权威": [],
-        "宏观市场": [],
-        "社会舆论": [],
-        "外媒涉华": [],
+        "政经人事": [],
+        "国际华人": [],
+        "社媒热榜": [],
     }
 
-    # 1. 官媒官网直抓（新闻联播 + 人民日报三版 + 中国政府网最新政策与要闻）
-    buckets["政经权威"].extend(fetch_xinwen_lianbo(today))
-    buckets["政经权威"].extend(fetch_peoples_daily(today))
-    buckets["政经权威"].extend(fetch_gov_cn_official(48, today))
+    buckets["政经人事"].extend(fetch_xinwen_lianbo(today))
+    buckets["政经人事"].extend(fetch_peoples_daily(today))
+    buckets["政经人事"].extend(fetch_gov_cn_official(today))
+    buckets["政经人事"].extend(fetch_wscn_lives(today))
 
-    # 2. 多轨 RSS（含《求是》网、部委、宏观市场、社会舆论、外媒涉华）
+    for c in fetch_zaobao_all(today):
+        buckets.setdefault(c.track, []).append(c)
+
+    buckets["社媒热榜"].extend(fetch_social_hotlists(today))
+
     for track, q, hl, gl, ceid, max_age_hours, is_official in _rss_specs(mode):
         buckets.setdefault(track, []).extend(
             fetch_google_news_rss(track, q, hl, gl, ceid, max_age_hours, today, official_direct=is_official)
         )
 
-    # 分轨配额（给足第一板块权威信息密度，同时保证二三板块多样性）
-    quotas = {
-        "政经权威": 42,
-        "宏观市场": 14,
-        "社会舆论": 24,
-        "外媒涉华": 24,
-    }
+    all_raw = buckets["政经人事"] + buckets["国际华人"] + buckets["社媒热榜"]
+    raw_total = len(all_raw)
 
+    # 先全局计算跨源共振度，再按含共振分的总优先级排序去重
+    annotate_cross_source_resonance(all_raw)
+
+    quotas = {"政经人事": 38, "国际华人": 32, "社媒热榜": 42}
     seen_global: set[str] = set()
     final_buckets: Dict[str, List[NewsCandidate]] = {}
     for track, items in buckets.items():
@@ -656,94 +985,123 @@ def collect_news_candidates(mode: str, today: datetime) -> Dict[str, List[NewsCa
         )
         deduped: List[NewsCandidate] = []
         for c in items:
-            norm = re.sub(r"[\W_]+", "", c.title.lower())[:24]
+            norm = re.sub(r"[\W_]+", "", c.title.lower())[:22]
             if not norm or norm in seen_global:
                 continue
             seen_global.add(norm)
             deduped.append(c)
-            if len(deduped) >= quotas.get(track, 16):
+            if len(deduped) >= quotas.get(track, 45):
                 break
         final_buckets[track] = deduped
-    return final_buckets
+
+    enriched = enrich_top_snippets(final_buckets, max_fetch=18)
+    print(f"[导语增强] 已并发抓回 {enriched} 条官网/早报/澎湃真实正文导语")
+    return final_buckets, raw_total
 
 
-def format_candidates_for_prompt(buckets: Dict[str, List[NewsCandidate]]) -> str:
+def format_candidates_for_prompt(buckets: Dict[str, List[NewsCandidate]]) -> tuple[str, Dict[int, str]]:
+    """不把冗长跳转 URL 塞进大模型，只给编号 [N]，节省 ~50% token 且彻底杜绝 URL 幻觉。"""
     sections: List[str] = []
+    id_to_url: Dict[int, str] = {}
     idx = 1
-    for track in ("政经权威", "宏观市场", "社会舆论", "外媒涉华"):
+    for track in ("政经人事", "国际华人", "社媒热榜"):
         items = buckets.get(track) or []
         if not items:
             continue
         lines = [f"### 【候选池：{track}】（共 {len(items)} 条）"]
         for c in items:
-            ts = c.published_at.strftime("%Y-%m-%d") if c.published_at else "近期"
-            line = f"[{idx}] ({ts} | {c.source}) {c.title}\n    URL: {c.url}"
+            id_to_url[idx] = c.url
+            ts = c.published_at.strftime("%m-%d") if c.published_at else "近期"
+            meta_parts: List[str] = []
+            if c.hot_meta:
+                meta_parts.append(c.hot_meta)
+            if len(c.cross_sources) >= 2:
+                meta_parts.append(f"跨{len(c.cross_sources)}源:{'/'.join(c.cross_sources[:3])}")
+            meta = f" | {' · '.join(meta_parts)}" if meta_parts else ""
+            line = f"[{idx}] ({ts}|{c.source}{meta}) {c.title}"
             if c.snippet:
-                line += f"\n    摘要: {c.snippet}"
+                line += f"\n    导语: {c.snippet[:160]}"
             lines.append(line)
             idx += 1
         sections.append("\n".join(lines))
-    return "\n\n".join(sections) if sections else "（本轮未抓取到符合时间窗口的候选新闻。）"
+    return "\n\n".join(sections), id_to_url
 
 
-def build_prompt(mode: str, today: datetime, buckets: Dict[str, List[NewsCandidate]]) -> tuple[str, str]:
+def build_prompt(
+    mode: str,
+    today: datetime,
+    buckets: Dict[str, List[NewsCandidate]],
+    recent_history: str,
+) -> tuple[str, str, Dict[int, str]]:
     date_str = today.strftime("%Y-%m-%d")
-    news_block = format_candidates_for_prompt(buckets)
+    news_block, id_to_url = format_candidates_for_prompt(buckets)
 
-    system_instruction = (
-        "你是一位兼具深度政策解读力、社会洞察力与国际视野的中国宏观政经首席研究员，为用户撰写每日《中国政经政策环境与舆论早报》。\n"
-        "写作铁律：\n"
-        "1. 严格基于下方【分轨候选新闻池】分析，所有 URL 必须原样复制自候选池，严禁编造新闻、数据或链接。\n"
-        "2. **第一板块（core_meetings）是重中之重**：不要只挑 1—2 条敷衍！请系统整合《新闻联播》、《人民日报》（头版/要闻/评论员观察）、"
-        "《求是》最新重点文章与深度调研、中国政府网最新红头文件以及最新宏观经济数据，拼出完整的**“当前国内政策环境、政治周期与经济趋势拼图”**"
-        "（一般输出 4—8 条，不同主题各成一条，同一事件多家重复报道再合并；涵盖高层会议、政治/人事周期信号、党报党刊舆论引导、部委/金融/基建/科技政策、宏观硬数据）。\n"
-        "3. **第二板块（domestic_hotspots）与第三板块（overseas_views）同样不能只给 1 条**："
-        "按【热门程度 + 重要性 + 特殊性】综合考量，各自精选 **3—5 条**不同维度的代表性内容：\n"
-        "   - 国内社会舆论：覆盖消费体感、就业/企业动态、民生治理、重大产业/科技事件等（坚决过滤明星八卦、体育赛事、与国内无关的纯海外车企新闻）。\n"
-        "   - 外媒涉华观察：覆盖不同海外主流媒体与多维议题（贸易顺差/出口、中美关系与关税、华尔街机构判断、科技/AI竞争、周边地缘互动等），全部用中文概括并点明“内外视角温差”。\n"
-        "4. 语言凝练、直击本质、不讲官话套话：每条说清“是什么 + 背后的政策/经济含义”，避免重复堆砌。\n\n"
-        + BASELINE_CONTEXT
+    system_instruction = "\n\n".join([
+        "你是用户的私人全网总编，每天帮用户省掉刷人民日报、新闻联播、求是、联合早报、BBC/NYT中文、微博、知乎、抖音、头条、百度和澎湃的时间。",
+        "所有事实必须严格来自下方【多源候选池】，每条填写对应的候选编号 source_id（整数），严禁脑补候选池未提供的具体数字、金额或人名。",
+        PANORAMA_SCOPE,
+        SCORING_RUBRIC,
+        HARD_CONSTRAINTS,
+    ])
+
+    mode_hint = (
+        f"今天是 {date_str}（北京时间）。请先核对下方【近3天已推送历史清单】避开无新进展的旧闻，"
+        "再严格按“先事实、后短评”顺序生成今日《全网全景日参》：\n"
+        "- 三大板块充分覆盖 ≥65 分的新增量（信息丰富时政经人事 5—7 条、国际华人 4—6 条、社媒热榜 5—7 条），一事一条，严禁拼凑无关事件。\n"
+        "- 全篇 S 级（≥88分）严格控制在 0—3 条以内，优先给带“跨多源”或一级重磅硬事件的条目。\n"
+        "- 每条 `note` 有真干货才写，事实已自明直接留空 `\"\"`，彻底零废话。\n"
+        "- 最后写 1—2 条极简短的真实关联观察（总字数 ≤320 字）；无强关联不硬凑。"
     )
+    if mode != "daily":
+        mode_hint = f"今天是 {date_str}，处于【{mode_label(mode)}】特殊节点。\n" + mode_hint
 
-    if mode == "review_cewc":
-        task_desc = (
-            f"今天是 {date_str}（北京时间）。执行【节点复盘·中央经济工作会议公报】：\n"
-            "第一板块以中央经济工作会议公报逐条核对五项验真尺为主，同时补充《人民日报》《新闻联播》《求是》配套定调（5—8条）；"
-            "二、三板块各选 3—4 条国内舆论反响与外媒/华尔街评价；在 macro_synthesis 给出“动真格 / 未动真格”的明确判断。"
-        )
-    elif mode == "review_npc_report":
-        task_desc = (
-            f"今天是 {date_str}（北京时间）。执行【节点复盘·两会政府工作报告】：\n"
-            "第一板块拆解预期目标升降、重点任务排序及官媒配套解读（5—8条）；二、三板块各选 3—4 条民生热议与外媒评价。"
-        )
-    elif mode == "review_budget":
-        task_desc = (
-            f"今天是 {date_str}（北京时间）。执行【节点复盘·中央和地方预算报告】：\n"
-            "第一板块核对教育医疗养老社保“投资于人”支出增速、基建占比与消费税改革进展（5—8条）；二、三板块补充国内舆论与外媒财政评价。"
-        )
-    else:
-        task_desc = (
-            f"今天是 {date_str}（北京时间）。请基于下方【分轨候选新闻池】，整理出信息密度高、层次分明的今日《中国政经政策环境与舆论早报》：\n"
-            "- **第一板块 core_meetings（核心主线，不硬限条数，建议 5—7 条）**：务必覆盖候选池中来自《新闻联播》《人民日报》（含头版/要闻/评论版）《求是》最新文章或调研、中国政府网及核心宏观数据的关键信号，帮助读者看清当前政策环境全貌（包括经济定调、政治与人事周期信号、党报党刊引导方向、硬数据）。\n"
-            "- **第二板块 domestic_hotspots（3—4 条）**：综合热门程度、重要性与特殊性挑选国内真热点，配深度分析。\n"
-            "- **第三板块 overseas_views（3—4 条）**：挑选不同外媒与不同切入点的涉华重磅报道，配“内外温差评析”。\n"
-            "- **tldr_bullets（4—6 条）**：覆盖今日所有核心脉络，手机第一屏 30 秒看完。\n"
-            "- **macro_synthesis（150—260 字）**：串联“官媒政策拼图 × 民间舆论体感 × 外媒外部视角”，形成整体判断。"
-        )
-
-    user_prompt = f"{task_desc}\n\n=== 分轨候选新闻池 ===\n{news_block}"
-    return system_instruction, user_prompt
+    user_prompt = (
+        f"{mode_hint}\n\n"
+        f"=== 近 3 天已推送历史清单（无实质新进展必须跳过，有新进展请标 [续进]） ===\n{recent_history}\n\n"
+        f"=== 今日多源候选池 ===\n{news_block}"
+    )
+    return system_instruction, user_prompt, id_to_url
 
 
-def parse_report_json(raw_text: str) -> PatrolReport:
+def parse_report_json(raw_text: str, id_to_url: Optional[Dict[int, str]] = None) -> PatrolReport:
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
     data = json.loads(cleaned)
     if not isinstance(data, dict):
-        raise ValueError("模型返回的 JSON 顶层结构不是对象。")
-    return PatrolReport.from_dict(data)
+        raise ValueError("模型返回的 JSON 顶层不是对象。")
+    return PatrolReport.from_dict(data, id_to_url=id_to_url)
+
+
+def run_deepseek_analysis(
+    system_instruction: str,
+    user_prompt: str,
+    id_to_url: Dict[int, str],
+) -> tuple[PatrolReport, str]:
+    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    model = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+    base_url = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
+    print(f"[AI] 正在调用 DeepSeek 模型：{model}")
+    schema_hint = (
+        "\n\n请严格输出合法的 JSON 对象（不要输出任何 Markdown 解释文字），字段顺序与定义必须完全符合以下 JSON Schema：\n"
+        + json.dumps(PATROL_REPORT_SCHEMA, ensure_ascii=False)
+    )
+    resp = requests.post(
+        f"{base_url}/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json={
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_instruction + schema_hint},
+                {"role": "user", "content": user_prompt},
+            ],
+            "response_format": {"type": "json_object"},
+        },
+        timeout=120,
+    )
+    resp.raise_for_status()
+    return parse_report_json(resp.json()["choices"][0]["message"]["content"], id_to_url=id_to_url), f"deepseek/{model}"
 
 
 def build_model_chain() -> List[str]:
@@ -757,193 +1115,128 @@ def build_model_chain() -> List[str]:
     return chain
 
 
-def run_gemini_analysis(
+def run_ai_analysis(
     mode: str,
     today: datetime,
     buckets: Dict[str, List[NewsCandidate]],
+    recent_history: str,
 ) -> tuple[PatrolReport, str]:
+    total_candidates = sum(len(v) for v in buckets.values())
+    if total_candidates == 0 and mode == "daily":
+        return PatrolReport(
+            politics_econ_items=[], global_chinese_items=[], social_hot_items=[],
+            day_tier="平淡日", has_substantive_news=False, has_clear_conclusion=False,
+            honest_verdict="今日未抓取到达标信息。", synthesis_sections=[],
+            headline=f"{today.strftime('%Y-%m-%d')} 今日无达标动态",
+            skipped_history_note="无", filtered_out_note="无候选。",
+        ), "none"
+
+    system_instruction, user_prompt, id_to_url = build_prompt(mode, today, buckets, recent_history)
+
+    if os.environ.get("DEEPSEEK_API_KEY", "").strip():
+        try:
+            return run_deepseek_analysis(system_instruction, user_prompt, id_to_url)
+        except Exception as exc:
+            print(f"[AI警告] DeepSeek 失败，回退至 Gemini 思考模型链：{exc}", file=sys.stderr)
+
     from google import genai
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        raise RuntimeError("缺少环境变量 GEMINI_API_KEY，请在 GitHub Secrets 或本地 .env 中配置。")
+        raise RuntimeError("缺少 GEMINI_API_KEY（或 DEEPSEEK_API_KEY）。")
 
-    total_candidates = sum(len(v) for v in buckets.values())
-    if total_candidates == 0 and mode == "daily":
-        return (
-            PatrolReport(
-                has_substantive_news=False,
-                headline=f"{today.strftime('%Y-%m-%d')} 今日无新增",
-                macro_synthesis="今日未抓取到实质性政经动态或重要热点。",
-            ),
-            "none",
-        )
-
-    system_instruction, user_prompt = build_prompt(mode, today, buckets)
-    enable_search = parse_bool_env("ENABLE_GOOGLE_SEARCH", False)
     client = genai.Client(
         api_key=api_key,
-        http_options={
-            "retry_options": {
-                "attempts": 2,
-                "initial_delay": 1.0,
-                "max_delay": 2.0,
-            }
-        },
+        http_options={"retry_options": {"attempts": 1}},
     )
 
     last_err: Optional[Exception] = None
     for model in build_model_chain():
         try:
-            print(f"[AI] 正在调用模型：{model}（候选新闻共 {total_candidates} 条）")
-            kwargs: Dict[str, Any] = {
-                "model": model,
-                "system_instruction": system_instruction,
-                "input": user_prompt,
-                "response_format": {
+            print(f"[AI] 正在调用全尺寸思考模型：{model}（精简候选 {total_candidates} 条，prompt={len(user_prompt)}字）")
+            interaction = client.interactions.create(
+                model=model,
+                system_instruction=system_instruction,
+                input=user_prompt,
+                response_format={
                     "type": "text",
                     "mime_type": "application/json",
                     "schema": PATROL_REPORT_SCHEMA,
                 },
-                "store": False,
-                "timeout": 60.0,
-            }
-            if enable_search:
-                kwargs["tools"] = [{"type": "google_search"}]
-
-            interaction = client.interactions.create(**kwargs)
+                store=False,
+                timeout=140.0,
+            )
             output_text = getattr(interaction, "output_text", None)
             if not output_text:
                 raise RuntimeError(f"模型 {model} 未返回文本（status={getattr(interaction, 'status', 'unknown')}）")
-            return parse_report_json(output_text), model
+            return parse_report_json(output_text, id_to_url=id_to_url), model
         except Exception as exc:
             last_err = exc
-            print(f"[AI警告] 模型 {model} 调用失败，尝试降级下一个模型：{exc}", file=sys.stderr)
+            print(f"[AI警告] 模型 {model} 失败，尝试下一个全尺寸模型：{exc}", file=sys.stderr)
 
-    raise RuntimeError(f"所有候选 Gemini 模型均调用失败，最后错误：{last_err}")
-
-
-def build_dry_run_report(today: datetime, empty: bool = False) -> tuple[PatrolReport, str]:
-    date_str = today.strftime("%Y-%m-%d")
-    if empty:
-        return (
-            PatrolReport(
-                has_substantive_news=False,
-                headline=f"{date_str} 今日无新增",
-                macro_synthesis="今日无新增实质性政经动态。",
-            ),
-            "dry-run",
-        )
-    return (
-        PatrolReport(
-            has_substantive_news=True,
-            headline="模拟早报：多源官媒全景 × 舆论 × 外媒",
-            tldr_bullets=[
-                "🏛️ 官媒定调：模拟整合新闻联播、人民日报与求是多维政策信号",
-                "🔥 社会舆论：模拟呈现多条民生消费与行业热点",
-                "🌍 外媒观察：模拟呈现多维海外涉华报道与温差评析",
-            ],
-            core_meetings=[
-                MeetingItem(
-                    channel="新闻联播",
-                    event=f"{date_str} 模拟测试：顶层会议与政策定调",
-                    core_content="展示核心政策增量。",
-                    policy_signal="区分给钱型与动制度型。",
-                    indicator_hits=["①消费税下划"],
-                    source_title="新闻联播（模拟）",
-                    source_url="https://tv.cctv.com/",
-                )
-            ],
-            domestic_hotspots=[
-                HotspotItem(
-                    topic="模拟热点：民生与消费体感",
-                    heat_tag="民生体感",
-                    facts="展示国内关注焦点。",
-                    analysis="关联供强需弱与收入预期。",
-                    source_title="第一财经（模拟）",
-                    source_url="https://www.yicai.com/",
-                )
-            ],
-            overseas_views=[
-                OverseasItem(
-                    outlet="Reuters",
-                    topic="模拟外媒：关注中国出口与内需分化",
-                    key_points="海外机构聚焦顺差新高与内需节奏。",
-                    analysis="印证外强内弱格局。",
-                    source_url="https://www.reuters.com/",
-                )
-            ],
-            macro_synthesis="本次为 Dry-Run 模拟运行。",
-        ),
-        "dry-run",
-    )
+    raise RuntimeError(f"所有全尺寸模型均调用失败，最后错误：{last_err}")
 
 
 def mode_label(mode: str) -> str:
     return {
-        "daily": "政经与舆论早报",
+        "daily": "全网全景日参",
         "review_cewc": "节点复盘·中央经济工作会议",
         "review_npc_report": "节点复盘·两会政府工作报告",
         "review_budget": "节点复盘·两会预算报告",
     }.get(mode, mode)
 
 
-def render_ledger_entry(report: PatrolReport, today: datetime, mode: str, model_used: str) -> str:
+def render_ledger_entry(
+    report: PatrolReport,
+    today: datetime,
+    mode: str,
+    model_used: str,
+    funnel_stats: str,
+) -> str:
     date_str = today.strftime("%Y-%m-%d")
     tag = mode_label(mode)
     header = f"## {date_str}（{tag}）"
 
     if not report.has_substantive_news and mode == "daily":
-        return f"\n{header}\n- 今日无新增实质性政经动态或重要社会/涉华热点。\n"
+        return f"\n{header}\n- 今日平淡，无 ≥65 分新增动态。（{funnel_stats}）\n"
 
-    lines = [f"\n{header}"]
-    if report.tldr_bullets:
-        lines.append("### ⚡ 30秒速览")
-        for b in report.tldr_bullets:
-            lines.append(f"- {b}")
+    c_tag = "存在明确关联主线" if report.has_clear_conclusion else "多点并行·不硬凑结论"
+    lines = [
+        f"\n{header}",
+        f"**标题**：{report.headline}（{report.day_tier} · {c_tag}）",
+        "",
+        f"> **实话定性**：{report.honest_verdict}",
+        "",
+    ]
+
+    if report.synthesis_sections:
+        lines.append("### 🧭 简短交叉观察")
+        for sec in report.synthesis_sections:
+            lines.append(f"- **{sec.heading}**：{sec.body}")
         lines.append("")
 
-    if report.core_meetings:
-        lines.append(f"### 🏛️ 一、国内政策环境与权威动态（{len(report.core_meetings)} 条）")
-        for idx, item in enumerate(report.core_meetings, 1):
-            lines.append(f"**{idx}. [{item.channel}] {item.event}**")
-            lines.append(f"- **核心增量**：{item.core_content}")
-            lines.append(f"- **政策信号**：{item.policy_signal}")
-            if item.indicator_hits:
-                lines.append(f"- **关联主线/验真尺**：{'、'.join(item.indicator_hits)}")
-            if item.source_url:
-                lines.append(f"- **来源**：[{item.source_title}]({item.source_url})")
-            else:
-                lines.append(f"- **来源**：{item.source_title}")
+    def _dump(title: str, items: List[PanoramaItem]) -> None:
+        if not items:
+            return
+        lines.append(f"### {title}（{len(items)} 条）")
+        for idx, it in enumerate(items, 1):
+            link = f" [原文]({it.source_url})" if it.source_url else ""
+            basis = f"（{it.score_basis}）" if it.score_basis else ""
+            lines.append(
+                f"**{idx}. [{it.grade}·{it.score}{basis}] [{it.source_label} · {it.fact_type}] [{it.polarity} | {it.scope}] {it.title}**{link}"
+            )
+            lines.append(f"- **事实**：{it.facts}")
+            if it.note:
+                lines.append(f"- **短评**：{it.note}")
             lines.append("")
 
-    if report.domestic_hotspots:
-        lines.append(f"### 🔥 二、国内社会热点与舆论焦点（{len(report.domestic_hotspots)} 条）")
-        for idx, h in enumerate(report.domestic_hotspots, 1):
-            lines.append(f"**{idx}. [{h.heat_tag}] {h.topic}**")
-            lines.append(f"- **事实焦点**：{h.facts}")
-            lines.append(f"- **深度解读**：{h.analysis}")
-            if h.source_url:
-                lines.append(f"- **来源**：[{h.source_title}]({h.source_url})")
-            else:
-                lines.append(f"- **来源**：{h.source_title}")
-            lines.append("")
+    _dump("🏛️ 一、政经、高层论述与人事动态", report.politics_econ_items)
+    _dump("🌏 二、国际博弈与全球华人热点", report.global_chinese_items)
+    _dump("🔥 三、全网社媒热榜精选（微博/知乎/抖音/头条/百度/澎湃）", report.social_hot_items)
 
-    if report.overseas_views:
-        lines.append(f"### 🌍 三、外媒涉华观察（{len(report.overseas_views)} 条）")
-        for idx, o in enumerate(report.overseas_views, 1):
-            lines.append(f"**{idx}. [{o.outlet}] {o.topic}**")
-            lines.append(f"- **报道要点**：{o.key_points}")
-            lines.append(f"- **温差评析**：{o.analysis}")
-            if o.source_url:
-                lines.append(f"- **原文**：[查看报道]({o.source_url})")
-            lines.append("")
-
-    if report.macro_synthesis:
-        lines.append("### 🧭 四、政策环境与趋势综合研判")
-        lines.append(f"> {report.macro_synthesis}\n")
-
-    lines.append(f"<sub>分析模型：{model_used}</sub>\n")
+    lines.append(
+        f"<sub>漏斗：{funnel_stats} | 跳过旧闻：{report.skipped_history_note} | 筛除：{report.filtered_out_note} | 模型：{model_used}</sub>\n"
+    )
     return "\n".join(lines)
 
 
@@ -951,179 +1244,157 @@ def _esc(text: str) -> str:
     return html.escape(text or "", quote=True)
 
 
-def render_push_html(report: PatrolReport, today: datetime, mode: str, model_used: str) -> tuple[str, str]:
-    """为 PushPlus 微信端生成移动端报刊级多条精排 HTML 卡片。"""
+def _score_pill(grade: str, score: int) -> str:
+    cls = "sc-s" if (score >= 88 or grade.startswith("S")) else ("sc-a" if score >= 74 else "sc-b")
+    return f'<span class="pl {cls}">{_esc(grade)}·{score}</span>'
+
+
+def _meta_pills(fact_type: str, polarity: str, scope: str, score_basis: str) -> str:
+    ft_cls = "ft-rumor" if ("传闻" in fact_type or "分析" in fact_type) else "ft-ok"
+    if "正向" in polarity or "改善" in polarity:
+        p_cls = "p-pos"
+    elif "承压" in polarity or "风险" in polarity:
+        p_cls = "p-neg"
+    elif "争议" in polarity or "突发" in polarity:
+        p_cls = "p-mix"
+    else:
+        p_cls = "p-neu"
+    basis_html = f'<span class="bs">· {_esc(score_basis)}</span>' if score_basis else ""
+    return (
+        f'<span class="tg {ft_cls}">{_esc(fact_type)}</span>'
+        f'<span class="tg {p_cls}">{_esc(polarity)}</span>'
+        f'<span class="tg p-scp">{_esc(scope)}</span>'
+        f'{basis_html}'
+    )
+
+
+def _shorten_url_for_display(url: str) -> str:
+    if len(url) > 220:
+        return ""
+    return url
+
+
+def render_push_html(
+    report: PatrolReport,
+    today: datetime,
+    mode: str,
+    model_used: str,
+    funnel_stats: str,
+) -> tuple[str, str]:
     date_str = today.strftime("%Y-%m-%d")
     weekday_cn = "一二三四五六日"[today.weekday()]
     tag = mode_label(mode)
     title = report.headline or f"{date_str} {tag}"
+    tier_cls = "t-s" if "重磅" in report.day_tier else "t-a"
+    all_items = report.politics_econ_items + report.global_chinese_items + report.social_hot_items
+    s_n = sum(1 for x in all_items if x.grade == "S级")
+    a_n = sum(1 for x in all_items if x.grade == "A级")
+    b_n = len(all_items) - s_n - a_n
 
-    stats_bar = (
-        f"政经 {len(report.core_meetings)} · "
-        f"舆论 {len(report.domestic_hotspots)} · "
-        f"外媒 {len(report.overseas_views)}"
+    css = (
+        "<style>"
+        ".w{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;color:#1f2937;line-height:1.62;font-size:13.6px;max-width:680px;margin:0 auto}"
+        ".hd{background:linear-gradient(135deg,#0f172a,#1e293b);color:#fff;padding:14px 16px;border-radius:10px;margin-bottom:12px}"
+        ".hm{font-size:11px;opacity:.88;margin-bottom:5px}"
+        ".ht{font-size:16.8px;font-weight:700;line-height:1.38;margin-bottom:7px}"
+        ".hv{font-size:12.8px;line-height:1.54;color:#cbd5e1;border-top:1px solid rgba(255,255,255,.18);padding-top:7px}"
+        ".t-s{background:#dc2626;color:#fff;padding:1px 6px;border-radius:4px;font-weight:700;margin-right:5px}"
+        ".t-a{background:#2563eb;color:#fff;padding:1px 6px;border-radius:4px;font-weight:700;margin-right:5px}"
+        ".syn{background:#f8fafc;border:1px solid #cbd5e1;border-top:3px solid #0f172a;border-radius:8px;padding:11px 13px;margin-bottom:14px}"
+        ".syn-n{border-top-color:#64748b}"
+        ".st{font-size:14px;font-weight:700;color:#0f172a;margin-bottom:7px}"
+        ".si{margin-bottom:6px;color:#334155}.si b{color:#1e3a5f}"
+        ".sec{margin-bottom:14px}"
+        ".shd{font-size:14px;font-weight:700;padding-bottom:4px;margin-bottom:8px;border-bottom:2px solid}"
+        ".sp{color:#1d4e89;border-color:#1d4e89}.so{color:#0f766e;border-color:#0f766e}.ss{color:#c2410c;border-color:#c2410c}"
+        ".c{border-radius:7px;padding:8px 11px;margin-bottom:7px;border:1px solid #e2e8f0;border-left:3.5px solid #1d4e89;background:#fff}"
+        ".co{background:#f0fdfa;border-color:#ccfbf1;border-left-color:#0f766e}"
+        ".cs{background:#fff7ed;border-color:#ffedd5;border-left-color:#c2410c}"
+        ".ct{margin-bottom:3px;font-weight:700;color:#0f172a}"
+        ".pl{display:inline-block;color:#fff;font-size:10.8px;font-weight:700;padding:1px 5px;border-radius:4px;margin-right:4px}"
+        ".sc-s{background:#dc2626}.sc-a{background:#1e3a5f}.sc-b{background:#64748b}"
+        ".sr{display:inline-block;background:#e2e8f0;color:#334155;font-size:10.8px;font-weight:600;padding:1px 5px;border-radius:4px;margin-right:4px}"
+        ".tg{display:inline-block;font-size:10.2px;padding:0 5px;border-radius:3px;margin-right:4px}"
+        ".ft-ok{background:#dbeafe;color:#1e40af}.ft-rumor{background:#fef08a;color:#854d0e}"
+        ".p-pos{background:#dcfce7;color:#166534}.p-neg{background:#fee2e2;color:#991b1b}.p-mix{background:#ffedd5;color:#9a3412}.p-neu{background:#e2e8f0;color:#334155}"
+        ".p-scp{background:#f1f5f9;color:#475569;border:1px solid #cbd5e1}"
+        ".bs{font-size:10.5px;color:#64748b}"
+        ".cf{font-size:12.9px;color:#334155;margin:4px 0 2px}.cn{font-size:12.5px;color:#475569}"
+        ".ft{background:#f1f5f9;border-radius:7px;padding:9px 11px;font-size:11.2px;color:#475569;line-height:1.56}"
+        "a{color:#1d4e89;text-decoration:none}"
+        "</style>"
     )
 
     parts: List[str] = [
-        '<div style="font-family:-apple-system,BlinkMacSystemFont,\'PingFang SC\',\'Microsoft YaHei\',sans-serif;'
-        'color:#1f2937;line-height:1.66;font-size:14px;max-width:680px;margin:0 auto;">',
-        # 顶栏横幅
-        '<div style="background:linear-gradient(135deg,#0b2239 0%,#1d4e89 100%);color:#ffffff;'
-        'padding:16px 18px;border-radius:10px;margin-bottom:14px;">',
-        f'<div style="font-size:11px;letter-spacing:0.8px;opacity:0.86;margin-bottom:5px;">'
-        f'{_esc(tag)} · {date_str} 星期{weekday_cn} · {stats_bar}</div>',
-        f'<div style="font-size:17px;font-weight:700;line-height:1.42;">{_esc(title)}</div>',
-        '</div>',
+        css,
+        '<div class="w"><div class="hd">',
+        f'<div class="hm"><span class="{tier_cls}">{_esc(report.day_tier)}</span>{_esc(tag)} · {date_str} 周{weekday_cn} · S:{s_n} / A:{a_n} / B+:{b_n}</div>',
+        f'<div class="ht">{_esc(title)}</div>',
+        f'<div class="hv">{_esc(report.honest_verdict)}</div></div>',
     ]
 
-    # ⚡ 30秒速览
-    if report.tldr_bullets:
-        parts.append(
-            '<div style="background:#fffbeb;border:1px solid #fde68a;border-left:4px solid #d97706;'
-            'border-radius:8px;padding:12px 14px;margin-bottom:16px;">'
-            '<div style="font-size:13px;font-weight:700;color:#92400e;margin-bottom:6px;">⚡ 30秒全景速览</div>'
-            '<ul style="margin:0;padding-left:18px;color:#374151;">'
-        )
-        for b in report.tldr_bullets:
-            parts.append(f'<li style="margin-bottom:4px;">{_esc(b)}</li>')
-        parts.append("</ul></div>")
+    if report.synthesis_sections:
+        syn_cls = "syn" if report.has_clear_conclusion else "syn syn-n"
+        box_title = "🧭 简短交叉观察（有关联才关联）" if report.has_clear_conclusion else "🧭 今日多点梳理（不硬凑单一结论）"
+        parts.append(f'<div class="{syn_cls}"><div class="st">{box_title}</div>')
+        for sec in report.synthesis_sections:
+            parts.append(f'<div class="si"><b>• {_esc(sec.heading)}：</b>{_esc(sec.body)}</div>')
+        parts.append("</div>")
 
-    # 🏛️ 一、国内政策环境与权威动态（主线）
-    if report.core_meetings:
-        parts.append(
-            '<div style="margin-bottom:18px;">'
-            '<div style="font-size:15px;font-weight:700;color:#0f2942;border-bottom:2px solid #1d4e89;'
-            'padding-bottom:5px;margin-bottom:10px;">'
-            f'🏛️ 一、国内政策环境与权威动态（{len(report.core_meetings)}条 · 主线）</div>'
-        )
-        for idx, item in enumerate(report.core_meetings, 1):
-            badges = ""
-            if item.indicator_hits:
-                pills = "".join(
-                    f'<span style="display:inline-block;background:#dbeafe;color:#1e40af;'
-                    f'font-size:11px;padding:1px 7px;border-radius:99px;margin:2px 4px 2px 0;">'
-                    f'{_esc(hit)}</span>'
-                    for hit in item.indicator_hits
+    def _render(heading: str, hd_cls: str, card_cls: str, items: List[PanoramaItem]) -> None:
+        if not items:
+            return
+        parts.append(f'<div class="sec"><div class="shd {hd_cls}">{heading}（{len(items)}条）</div>')
+        for it in items:
+            safe_url = _shorten_url_for_display(it.source_url)
+            link_html = f' · <a href="{_esc(safe_url)}">原文↗</a>' if safe_url else ""
+            if it.note:
+                body_html = (
+                    f'<div class="cf"><b>事实：</b>{_esc(it.facts)}</div>'
+                    f'<div class="cn"><b>短评：</b>{_esc(it.note)}{link_html}</div>'
                 )
-                badges = f'<div style="margin:6px 0 3px;">{pills}</div>'
-
-            src_html = (
-                f'<a href="{_esc(item.source_url)}" style="color:#1d4e89;text-decoration:none;">{_esc(item.source_title or "查看原文")} ↗</a>'
-                if item.source_url
-                else _esc(item.source_title)
-            )
+            else:
+                body_html = f'<div class="cf">{_esc(it.facts)}{link_html}</div>'
             parts.append(
-                '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-left:4px solid #1d4e89;'
-                'border-radius:8px;padding:11px 13px;margin-bottom:10px;">'
-                '<div style="margin-bottom:6px;">'
-                f'<span style="display:inline-block;background:#1d4e89;color:#ffffff;font-size:11px;'
-                f'font-weight:600;padding:1px 7px;border-radius:4px;margin-right:6px;">{_esc(item.channel)}</span>'
-                f'<span style="font-size:14.5px;font-weight:700;color:#0f172a;">{idx}. {_esc(item.event)}</span>'
-                '</div>'
-                f'<div style="margin-bottom:5px;"><span style="font-weight:600;color:#334155;">要点：</span>{_esc(item.core_content)}</div>'
-                f'<div style="margin-bottom:3px;"><span style="font-weight:600;color:#1d4e89;">信号：</span>{_esc(item.policy_signal)}</div>'
-                f'{badges}'
-                f'<div style="font-size:11.5px;color:#64748b;margin-top:5px;">来源：{src_html}</div>'
+                f'<div class="c {card_cls}">'
+                f'<div class="ct">{_score_pill(it.grade, it.score)}<span class="sr">{_esc(it.source_label)}</span>{_esc(it.title)}</div>'
+                f'<div>{_meta_pills(it.fact_type, it.polarity, it.scope, it.score_basis)}</div>'
+                f'{body_html}'
                 '</div>'
             )
         parts.append("</div>")
 
-    # 🔥 二、国内社会热点与舆论焦点
-    if report.domestic_hotspots:
-        parts.append(
-            '<div style="margin-bottom:18px;">'
-            '<div style="font-size:15px;font-weight:700;color:#9a3412;border-bottom:2px solid #ea580c;'
-            'padding-bottom:5px;margin-bottom:10px;">'
-            f'🔥 二、国内社会热点与舆论焦点（{len(report.domestic_hotspots)}条）</div>'
-        )
-        for idx, h in enumerate(report.domestic_hotspots, 1):
-            src_html = (
-                f'<a href="{_esc(h.source_url)}" style="color:#c2410c;text-decoration:none;">{_esc(h.source_title or "查看报道")} ↗</a>'
-                if h.source_url
-                else _esc(h.source_title)
-            )
-            parts.append(
-                '<div style="background:#fff7ed;border:1px solid #fed7aa;border-left:4px solid #ea580c;'
-                'border-radius:8px;padding:11px 13px;margin-bottom:10px;">'
-                '<div style="margin-bottom:6px;">'
-                f'<span style="display:inline-block;background:#ea580c;color:#ffffff;font-size:11px;'
-                f'font-weight:600;padding:1px 7px;border-radius:4px;margin-right:6px;">{_esc(h.heat_tag)}</span>'
-                f'<span style="font-size:14.5px;font-weight:700;color:#431407;">{idx}. {_esc(h.topic)}</span>'
-                '</div>'
-                f'<div style="margin-bottom:5px;"><span style="font-weight:600;color:#7c2d12;">焦点：</span>{_esc(h.facts)}</div>'
-                f'<div style="margin-bottom:3px;"><span style="font-weight:600;color:#c2410c;">解读：</span>{_esc(h.analysis)}</div>'
-                f'<div style="font-size:11.5px;color:#78716c;margin-top:5px;">来源：{src_html}</div>'
-                '</div>'
-            )
-        parts.append("</div>")
-
-    # 🌍 三、外媒涉华观察
-    if report.overseas_views:
-        parts.append(
-            '<div style="margin-bottom:18px;">'
-            '<div style="font-size:15px;font-weight:700;color:#115e59;border-bottom:2px solid #0d9488;'
-            'padding-bottom:5px;margin-bottom:10px;">'
-            f'🌍 三、外媒涉华观察（{len(report.overseas_views)}条）</div>'
-        )
-        for idx, o in enumerate(report.overseas_views, 1):
-            link_html = (
-                f'<a href="{_esc(o.source_url)}" style="color:#0f766e;text-decoration:none;">原文链接 ↗</a>'
-                if o.source_url
-                else ""
-            )
-            parts.append(
-                '<div style="background:#f0fdfa;border:1px solid #99f6e4;border-left:4px solid #0d9488;'
-                'border-radius:8px;padding:11px 13px;margin-bottom:10px;">'
-                '<div style="margin-bottom:6px;">'
-                f'<span style="display:inline-block;background:#0f766e;color:#ffffff;font-size:11px;'
-                f'font-weight:600;padding:1px 7px;border-radius:4px;margin-right:6px;">{_esc(o.outlet)}</span>'
-                f'<span style="font-size:14.5px;font-weight:700;color:#134e4a;">{idx}. {_esc(o.topic)}</span>'
-                '</div>'
-                f'<div style="margin-bottom:5px;"><span style="font-weight:600;color:#115e59;">要点：</span>{_esc(o.key_points)}</div>'
-                f'<div style="margin-bottom:3px;"><span style="font-weight:600;color:#0f766e;">温差：</span>{_esc(o.analysis)}</div>'
-                f'<div style="font-size:11.5px;color:#64748b;margin-top:5px;">{link_html}</div>'
-                '</div>'
-            )
-        parts.append("</div>")
-
-    # 🧭 四、全景综合研判
-    if report.macro_synthesis:
-        parts.append(
-            '<div style="background:#f1f5f9;border:1px solid #cbd5e1;border-radius:8px;'
-            'padding:13px 15px;margin-bottom:14px;">'
-            '<div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:6px;">🧭 四、政策环境与趋势综合研判</div>'
-            f'<div style="color:#1e293b;">{_esc(report.macro_synthesis)}</div>'
-            '</div>'
-        )
+    _render("🏛️ 一、政经、高层论述与人事动态", "sp", "", report.politics_econ_items)
+    _render("🌏 二、国际博弈与全球华人热点", "so", "co", report.global_chinese_items)
+    _render("🔥 三、全网社媒热榜（微博/知乎/抖音/头条/百度/澎湃）", "ss", "cs", report.social_hot_items)
 
     parts.append(
-        f'<div style="text-align:center;font-size:11px;color:#94a3b8;padding-top:6px;border-top:1px dashed #e2e8f0;">'
-        f'信源：新闻联播 · 人民日报 · 求是 · 中国政府网 · 社会舆论 · 国际主流媒体<br/>'
-        f'分析引擎：{_esc(model_used)} · 已同步归档至《经济会议台账.md》</div>'
-        '</div>'
+        '<div class="ft">'
+        f'<b>📊 漏斗</b>：{_esc(funnel_stats)}<br/>'
+        f'<b>♻️ 跨日去重</b>：{_esc(report.skipped_history_note)}<br/>'
+        f'<b>🧹 筛除噪音</b>：{_esc(report.filtered_out_note)}<br/>'
+        '<b>📏 分级尺</b>：S级≥88(稀缺≤3条) / A级74-87 / B+级65-73，结合跨源共振与官网导语防脑补<br/>'
+        f'<b>🧠 模型</b>：{_esc(model_used)} · 完整链接已归档《经济会议台账.md》'
+        '</div></div>'
     )
-    return title, "".join(parts)
-
-
-def render_push_markdown(report: PatrolReport, today: datetime, mode: str, model_used: str) -> tuple[str, str]:
-    title = report.headline or f"{today.strftime('%Y-%m-%d')} {mode_label(mode)}"
-    md = render_ledger_entry(report, today, mode, model_used).strip()
-    return title, md
+    html_out = "".join(parts)
+    if len(html_out) > 19000:
+        html_out = re.sub(r' · <a href="[^"]+">原文↗</a>', "", html_out)
+    return title, html_out
 
 
 def append_to_ledger(entry_md: str, today: datetime, mode: str, force: bool = False) -> bool:
     if not LEDGER_PATH.exists():
-        LEDGER_PATH.write_text("# 中国政经会议与舆论巡检台账\n", encoding="utf-8")
+        LEDGER_PATH.write_text("# 中国政经与全网舆论巡检台账\n", encoding="utf-8")
 
     content = LEDGER_PATH.read_text(encoding="utf-8")
     date_header = f"## {today.strftime('%Y-%m-%d')}（{mode_label(mode)}）"
 
     if date_header in content and not force:
-        print(f"[台账] 已存在条目“{date_header}”，跳过重复写入（如需覆盖请设置 FORCE_RUN=true）。")
+        print(f"[台账] 已存在条目“{date_header}”，跳过重复写入。")
         return False
 
     if date_header in content and force:
-        # 强制重跑时替换当天旧条目，避免同一天出现两段重复记录
         idx = content.index(date_header)
         next_match = re.search(r"\n## \d{4}-\d{2}-\d{2}", content[idx + len(date_header):])
         if next_match:
@@ -1158,16 +1429,13 @@ def push_pushplus(token: str, title: str, content_html: str) -> None:
     data = resp.json()
     if data.get("code") != 200:
         raise RuntimeError(f"PushPlus 推送失败: {data}")
-    print(f"[推送] PushPlus HTML 早报发送成功（msg={data.get('msg')}）")
+    print(f"[推送] PushPlus HTML V6 发送成功（len={len(content_html)}, msg={data.get('msg')}）")
 
 
 def push_serverchan(sendkey: str, title: str, content_md: str) -> None:
     resp = requests.post(
         f"https://sctapi.ftqq.com/{sendkey}.send",
-        data={
-            "title": title[:100],
-            "desp": content_md,
-        },
+        data={"title": title[:100], "desp": content_md},
         timeout=20,
     )
     resp.raise_for_status()
@@ -1180,7 +1448,6 @@ def push_serverchan(sendkey: str, title: str, content_md: str) -> None:
 def send_notifications(title: str, content_html: str, content_md: str) -> int:
     pushplus_token = os.environ.get("PUSHPLUS_TOKEN", "").strip()
     serverchan_key = os.environ.get("SERVERCHAN_SENDKEY", "").strip()
-
     sent = 0
     if pushplus_token:
         push_pushplus(pushplus_token, title, content_html)
@@ -1188,13 +1455,8 @@ def send_notifications(title: str, content_html: str, content_md: str) -> int:
     if serverchan_key:
         push_serverchan(serverchan_key, title, content_md)
         sent += 1
-
     if sent == 0:
-        print("[推送] 未配置推送 Token，以下为 Markdown 内容预览：")
-        print("=" * 60)
-        print(f"标题: {title}\n")
-        print(content_md)
-        print("=" * 60)
+        print("[推送] 未配置推送 Token，内容预览：\n" + content_md)
     return sent
 
 
@@ -1206,74 +1468,60 @@ def parse_bool_env(name: str, default: bool = False) -> bool:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="中国政经政策环境与舆论早报自动巡检 + 微信推送")
+    parser = argparse.ArgumentParser(description="中文世界全景日参 V6")
     parser.add_argument(
         "--mode",
         default=os.environ.get("PATROL_MODE", "auto"),
         choices=["auto", "daily", "review_cewc", "review_npc_report", "review_budget"],
-        help="运行模式（默认 auto：按日期自动区分日常早报与三大复盘节点）",
     )
-    parser.add_argument("--dry-run", action="store_true", help="模拟运行（不抓取、不调 API、默认不写台账）")
-    parser.add_argument("--dry-run-empty", action="store_true", help="配合 --dry-run 模拟无新增场景")
-    parser.add_argument("--write-ledger", action="store_true", help="配合 --dry-run 使用时允许写入台账")
-    parser.add_argument("--test-push", action="store_true", help="立即发送一条微信排版测试卡片")
-    parser.add_argument("--always-push", action="store_true", help="即使无实质动态也推送")
-    parser.add_argument("--force", action="store_true", help="忽略同日去重，覆盖更新台账并推送")
+    parser.add_argument("--test-push", action="store_true")
+    parser.add_argument("--always-push", action="store_true")
+    parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
 
     today = now_bjt()
-
-    if args.test_push:
-        report, model_used = build_dry_run_report(today, empty=False)
-        title, html_body = render_push_html(report, today, "daily", model_used)
-        _, md_body = render_push_markdown(report, today, "daily", model_used)
-        send_notifications(title, html_body, md_body)
-        return 0
-
     mode = resolve_mode(args.mode, today)
     always_push = args.always_push or parse_bool_env("ALWAYS_PUSH", False)
     force_run = args.force or parse_bool_env("FORCE_RUN", False)
 
     print(f"[启动] 当前北京时间：{today.strftime('%Y-%m-%d %H:%M:%S')} | 模式：{mode}（{mode_label(mode)}）")
 
-    # 提前同日去重检查：若双保险定时任务第二次触发且当日已成功记录，直接 0 消耗退出
-    if not args.dry_run and not force_run and LEDGER_PATH.exists():
+    if not force_run and LEDGER_PATH.exists():
         date_header = f"## {today.strftime('%Y-%m-%d')}（{mode_label(mode)}）"
         if date_header in LEDGER_PATH.read_text(encoding="utf-8"):
-            print(f"[跳过] 台账已存在“{date_header}”，本次为兜底补跑触发，直接退出（零 API 消耗、不重复推送）。")
+            print(f"[跳过] 台账已存在“{date_header}”，本次为兜底补跑触发，直接 0 消耗退出。")
             return 0
 
-    if args.dry_run:
-        report, model_used = build_dry_run_report(today, empty=args.dry_run_empty)
-    else:
-        buckets = collect_news_candidates(mode, today)
-        counts_str = " / ".join(f"{k}:{len(v)}" for k, v in buckets.items())
-        print(f"[抓取] 多源候选池 -> {counts_str}")
-        report, model_used = run_gemini_analysis(mode, today, buckets)
+    recent_history = load_recent_pushed_history(today, lookback_days=3)
+    buckets, raw_total = collect_news_candidates(mode, today)
+    dedup_total = sum(len(v) for v in buckets.values())
+    counts_str = " / ".join(f"{k}:{len(v)}" for k, v in buckets.items())
+    print(f"[抓取] 原始 {raw_total} 条 -> 去重入池 {dedup_total} 条（{counts_str}）")
 
+    report, model_used = run_ai_analysis(mode, today, buckets, recent_history)
+    selected_total = (
+        len(report.politics_econ_items)
+        + len(report.global_chinese_items)
+        + len(report.social_hot_items)
+    )
+    s_n = sum(1 for x in (report.politics_econ_items + report.global_chinese_items + report.social_hot_items) if x.grade == "S级")
+    funnel_stats = (
+        f"12路抓取 {raw_total} 条 → 去重评估 {dedup_total} 条 → ≥65分入选 {selected_total} 条（S级仅{s_n}条）"
+    )
     print(
-        f"[结果] model={model_used} | has_substantive_news={report.has_substantive_news} | "
-        f"政经={len(report.core_meetings)} | 舆论={len(report.domestic_hotspots)} | 外媒={len(report.overseas_views)}"
+        f"[结果] model={model_used} | tier={report.day_tier} | clear_conclusion={report.has_clear_conclusion} | {funnel_stats}"
     )
 
-    entry_md = render_ledger_entry(report, today, mode, model_used)
-    if not args.dry_run or args.write_ledger:
-        written = append_to_ledger(entry_md, today, mode, force=force_run)
-    else:
-        print("[Dry-Run] 台账条目预览：\n" + entry_md)
-        written = True
-
-    should_push = report.has_substantive_news or mode != "daily" or always_push
+    entry_md = render_ledger_entry(report, today, mode, model_used, funnel_stats)
+    written = append_to_ledger(entry_md, today, mode, force=force_run)
     if not written and not force_run:
-        print("[推送] 今日已处理过同模式任务，跳过重复推送。")
         return 0
 
-    if should_push:
-        title, html_body = render_push_html(report, today, mode, model_used)
-        _, md_body = render_push_markdown(report, today, mode, model_used)
-        send_notifications(title, html_body, md_body)
+    if report.has_substantive_news or mode != "daily" or always_push:
+        title, html_body = render_push_html(report, today, mode, model_used, funnel_stats)
+        send_notifications(title, html_body, entry_md)
     else:
-        print("[推送] 今日无实质性政经动态或重要热点，按“无事不打扰”策略仅静默记录台账，不发微信。")
+        print("[推送] 今日平淡（无 ≥65 分新增动态），静默记台账不打扰。")
 
     return 0
 
@@ -1282,5 +1530,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as exc:
-        print(f"[错误] 巡检运行失败：{exc}", file=sys.stderr)
+        print(f"[错误] 运行失败：{exc}", file=sys.stderr)
         sys.exit(1)
